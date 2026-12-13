@@ -1,191 +1,456 @@
 import os
+import re
 import subprocess
-import whisper
-import torch
 import argparse
 import sys
 import shutil
 import json
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
+import torch
 from pathlib import Path
+from faster_whisper import WhisperModel, BatchedInferencePipeline, decode_audio
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 
 # --- DEFAULTS ---
 DEFAULT_OUTPUT = "converted_videos"
 MODEL_SIZE = "large-v3"
+WHISPER_BATCH_SIZE = 16
 CPU_PRESET = "8"
-DEFAULT_CRF = "24"
-TRANS_MODEL_NAME = "Helsinki-NLP/opus-mt-en-es"
+DEFAULT_CRF = "34"
+# One SVT-AV1 encode can't keep 24 threads busy at 720p. Measured on 720p
+# anime with 24 threads: 1 job 15.7x real time, 2 = 19.1x, 3 = 20.2x, 4 = 19.2x.
+DEFAULT_JOBS = 3
+# Local MarianMT models, one per translation direction (source, target).
+TRANS_MODELS = {
+    ("en", "es"): "Helsinki-NLP/opus-mt-en-es",
+    ("es", "en"): "Helsinki-NLP/opus-mt-es-en",
+}
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov"}
+SAMPLE_RATE = 16000
+
+# Before deleting an original (-r), the new file's duration must be within
+# this many seconds, or this fraction of the source duration, whichever is larger.
+DURATION_TOLERANCE_SEC = 2.0
+DURATION_TOLERANCE_FRAC = 0.02
+
+# Every ffmpeg call starts with this. -nostdin stops ffmpeg from reading the
+# terminal, which garbled the shell and let keypresses reach the encoders.
+FFMPEG = ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
+
+# Whisper language code -> (ISO 639-2 tag for MKV tracks, readable name).
+LANGUAGES = {
+    "en": ("eng", "English"), "es": ("spa", "Spanish"), "ja": ("jpn", "Japanese"),
+    "fr": ("fra", "French"), "de": ("deu", "German"), "it": ("ita", "Italian"),
+    "pt": ("por", "Portuguese"), "nl": ("nld", "Dutch"), "ru": ("rus", "Russian"),
+    "uk": ("ukr", "Ukrainian"), "pl": ("pol", "Polish"), "cs": ("ces", "Czech"),
+    "sk": ("slk", "Slovak"), "ro": ("ron", "Romanian"), "hu": ("hun", "Hungarian"),
+    "el": ("ell", "Greek"), "tr": ("tur", "Turkish"), "ar": ("ara", "Arabic"),
+    "he": ("heb", "Hebrew"), "fa": ("fas", "Persian"), "hi": ("hin", "Hindi"),
+    "bn": ("ben", "Bengali"), "ur": ("urd", "Urdu"), "ta": ("tam", "Tamil"),
+    "te": ("tel", "Telugu"), "zh": ("zho", "Chinese"), "yue": ("yue", "Cantonese"),
+    "ko": ("kor", "Korean"), "vi": ("vie", "Vietnamese"), "th": ("tha", "Thai"),
+    "id": ("ind", "Indonesian"), "ms": ("msa", "Malay"), "tl": ("tgl", "Tagalog"),
+    "sv": ("swe", "Swedish"), "no": ("nor", "Norwegian"), "nn": ("nno", "Nynorsk"),
+    "da": ("dan", "Danish"), "fi": ("fin", "Finnish"), "is": ("isl", "Icelandic"),
+    "ca": ("cat", "Catalan"), "gl": ("glg", "Galician"), "eu": ("eus", "Basque"),
+    "hr": ("hrv", "Croatian"), "sr": ("srp", "Serbian"), "bs": ("bos", "Bosnian"),
+    "sl": ("slv", "Slovenian"), "bg": ("bul", "Bulgarian"), "mk": ("mkd", "Macedonian"),
+    "lt": ("lit", "Lithuanian"), "lv": ("lav", "Latvian"), "et": ("est", "Estonian"),
+    "ka": ("kat", "Georgian"), "hy": ("hye", "Armenian"), "az": ("aze", "Azerbaijani"),
+    "kk": ("kaz", "Kazakh"), "uz": ("uzb", "Uzbek"), "sw": ("swa", "Swahili"),
+    "af": ("afr", "Afrikaans"), "cy": ("cym", "Welsh"), "ga": ("gle", "Irish"),
+    "la": ("lat", "Latin"), "haw": ("haw", "Hawaiian"),
+}
+# MKV files often use the ISO 639-2/B codes ("ger", "fre"); map them to the
+# 639-2/T codes used above so those tracks are recognised.
+ISO_639_2_B = {
+    "ger": "deu", "fre": "fra", "dut": "nld", "cze": "ces", "slo": "slk",
+    "rum": "ron", "gre": "ell", "per": "fas", "chi": "zho", "ice": "isl",
+    "baq": "eus", "geo": "kat", "arm": "hye", "mac": "mkd", "may": "msa",
+    "wel": "cym",
+}
 
 # env: videos, Python 3.10.11
 
-# Lazy-loaded translation model cache (only populated when an EN source is seen)
-_trans_cache = {"loaded": False, "tokenizer": None, "model": None}
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# Translation models are loaded on first use, one per direction.
+_trans_cache = {}
+
+# With --jobs > 1, several files are processed at once. They share one
+# Whisper model, so GPU work (Whisper + translation) runs one file at a time;
+# it is short next to the CPU encode, so this barely costs anything.
+GPU_LOCK = threading.Lock()
+# Show ffmpeg's live progress line only when one file runs at a time,
+# otherwise two progress lines overwrite each other.
+SHOW_FFMPEG_STATS = True
+# Running ffmpeg processes, so Ctrl-C can stop every one of them.
+_live_procs = set()
+_procs_lock = threading.Lock()
+_ctx = threading.local()
+# Set on Ctrl-C so running workers stop at the next step instead of
+# finishing their Whisper work (and starting new encodes) first.
+_abort = threading.Event()
+# Output paths taken by a file in this run. Two inputs with the same stem
+# (a.mp4, a.avi) map to the same .mkv; with --jobs > 1 both would pass the
+# exists() check and the second would overwrite the first.
+_claimed = set()
+_claimed_lock = threading.Lock()
 
 
-def get_translation_model():
-    if _trans_cache["loaded"]:
-        return _trans_cache["tokenizer"], _trans_cache["model"]
-    print("Loading Translation Model (Helsinki-NLP opus-mt-en-es)...")
-    try:
-        tok = AutoTokenizer.from_pretrained(TRANS_MODEL_NAME)
-        mdl = AutoModelForSeq2SeqLM.from_pretrained(TRANS_MODEL_NAME).to(
-            "cuda" if torch.cuda.is_available() else "cpu"
-        )
-        _trans_cache["tokenizer"] = tok
-        _trans_cache["model"] = mdl
-        print("   [System] Translation model loaded.")
-    except Exception as e:
-        print(f"Warning: Translation model failed to load. Error: {e}")
-    _trans_cache["loaded"] = True
-    return _trans_cache["tokenizer"], _trans_cache["model"]
+class Aborted(Exception):
+    pass
+
+
+def check_abort():
+    if _abort.is_set():
+        raise Aborted("Stopped by user.")
+
+
+def log(msg=""):
+    """Print, prefixed with the current file's short name when files run in parallel."""
+    label = getattr(_ctx, "label", None)
+    if label:
+        msg = msg.strip("\n")
+        print(f"[{label}] {msg.lstrip()}" if msg else "", flush=True)
+    else:
+        print(msg, flush=True)
+
+
+def short_label(path):
+    m = re.search(r"S\d{1,2}E\d{1,3}", path.stem, re.IGNORECASE)
+    return m.group(0).upper() if m else path.stem[:24]
+
+
+def start_process(cmd):
+    check_abort()
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+    with _procs_lock:
+        _live_procs.add(p)
+        # Ctrl-C may have come (and kill_all_processes run) while starting it.
+        aborted = _abort.is_set()
+    if aborted:
+        p.kill()
+    return p
+
+
+def stop_process(p):
+    if p is None:
+        return
+    if p.poll() is None:
+        p.kill()
+        p.wait()
+    with _procs_lock:
+        _live_procs.discard(p)
+
+
+def kill_all_processes():
+    with _procs_lock:
+        procs = list(_live_procs)
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+
+
+def get_translation_model(src, tgt):
+    key = (src, tgt)
+    if key not in _trans_cache:
+        name = TRANS_MODELS[key]
+        log(f"Loading Translation Model ({name})...")
+        try:
+            tok = AutoTokenizer.from_pretrained(name)
+            mdl = AutoModelForSeq2SeqLM.from_pretrained(name).to(DEVICE)
+            _trans_cache[key] = (tok, mdl)
+            log("   [System] Translation model loaded.")
+        except Exception as e:
+            log(f"Warning: Translation model failed to load. Error: {e}")
+            _trans_cache[key] = (None, None)
+    return _trans_cache[key]
 
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description="AI Video Dubbing & Format Converter")
     parser.add_argument("-i", "--input", type=str, required=True, help="Path to video file or folder.")
     parser.add_argument("-o", "--output", type=str, default=DEFAULT_OUTPUT, help="Output folder path.")
-    parser.add_argument("-l", "--language", type=str, default=None, choices=["en", "es"], help="Force language.")
+    parser.add_argument("-l", "--language", type=str, default=None,
+                        help="Force the spoken language (Whisper code, e.g. en, es, ja).")
     parser.add_argument("--crf", type=str, default=DEFAULT_CRF, help="Quality (lower is better).")
     parser.add_argument("-r", "--replace", action="store_true", help="Overwrite original file on success.")
-    return parser.parse_args()
+    parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS,
+                        help=f"Files to convert at the same time (default {DEFAULT_JOBS}).")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    return args
 
 
 def format_timestamp(seconds):
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int((seconds - int(seconds)) * 1000)
+    millis_total = int(round(seconds * 1000))
+    hours, rem = divmod(millis_total, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
     return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
 
 
-def is_already_processed(file_path):
+def lang_tag(code):
+    """ISO 639-2 tag and a readable title for a Whisper language code."""
+    return LANGUAGES.get(code, ("und", code.upper()))
+
+
+def normalize_tag(tag):
+    """Map a stream's language tag ('en', 'eng', 'ENG') to ISO 639-2."""
+    tag = (tag or "").lower()
+    if len(tag) == 2:
+        return LANGUAGES.get(tag, ("und",))[0]
+    return ISO_639_2_B.get(tag, tag) or "und"
+
+
+def probe(file_path):
+    """Return ffprobe's JSON for a file, or None if it cannot be read."""
     try:
         cmd = [
             "ffprobe", "-v", "quiet", "-print_format", "json",
             "-show_format", "-show_streams", str(file_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        data = json.loads(result.stdout)
-
-        if "format" in data and "tags" in data["format"]:
-            if data["format"]["tags"].get("comment") == "AI_PROCESSED":
-                return True
-
-        for stream in data.get("streams", []):
-            if stream["codec_type"] == "video" and stream["codec_name"] == "av1":
-                return True
+        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout)
     except Exception as e:
-        print(f"   [Warning] Could not probe file: {e}")
+        log(f"   [Warning] Could not probe file: {e}")
+        return None
+
+
+def probe_duration(file_path):
+    data = probe(file_path)
+    try:
+        return float(data["format"]["duration"])
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def is_already_processed(info):
+    tags = {k.lower(): v for k, v in info.get("format", {}).get("tags", {}).items()}
+    if tags.get("comment") == "AI_PROCESSED":
+        return True
+    for stream in info.get("streams", []):
+        if stream.get("codec_type") == "video" and stream.get("codec_name") == "av1":
+            return True
     return False
 
 
+def first_real_video_stream(info):
+    """Index (among video streams) of the first video that is not cover art."""
+    v_idx = 0
+    for stream in info.get("streams", []):
+        if stream.get("codec_type") != "video":
+            continue
+        if not stream.get("disposition", {}).get("attached_pic", 0):
+            return v_idx
+        v_idx += 1
+    return None
+
+
+def durations_match(source, output):
+    tolerance = max(DURATION_TOLERANCE_SEC, source * DURATION_TOLERANCE_FRAC)
+    return abs(source - output) <= tolerance
+
+
+def tagged_language(info, model):
+    """Whisper code from the first audio track's language tag, if it has a usable one."""
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "audio":
+            tag = (s.get("tags", {}).get("language") or "").lower()
+            tag = ISO_639_2_B.get(tag, tag)
+            if tag in model.supported_languages:
+                return tag
+            for code, (iso, _) in LANGUAGES.items():
+                if iso == tag:
+                    return code
+            return None
+    return None
+
+
 def detect_language(model, audio_path):
-    print("   [Auto-Detect] Sampling audio from 20%, 50%, and 80% marks for accuracy...")
-    audio = whisper.load_audio(str(audio_path))
-    total_samples = len(audio)
-    target_len = 16000 * 30
-
-    if total_samples <= target_len:
-        segment = audio
-    else:
-        chunk_len = 16000 * 10
-        p1 = int(total_samples * 0.20)
-        p2 = int(total_samples * 0.50)
-        p3 = int(total_samples * 0.80)
-        c1 = audio[p1: min(p1 + chunk_len, total_samples)]
-        c2 = audio[p2: min(p2 + chunk_len, total_samples)]
-        c3 = audio[p3: min(p3 + chunk_len, total_samples)]
-        segment = np.concatenate([c1, c2, c3])
-
-    segment = whisper.pad_or_trim(segment)
-    mel = whisper.log_mel_spectrogram(segment, n_mels=model.dims.n_mels).to(model.device)
-    _, probs = model.detect_language(mel)
-    detected_lang = max(probs, key=probs.get)
-    print(f"   [Auto-Detect] Detected: {detected_lang.upper()}")
-    return detected_lang
+    log("   [Auto-Detect] Listening to speech from across the file...")
+    audio = decode_audio(str(audio_path), sampling_rate=SAMPLE_RATE)
+    # Take 2 minutes from each of 3 points, then let VAD keep only speech, so
+    # music, silence and fight noise don't decide the language.
+    window = SAMPLE_RATE * 120
+    if len(audio) > window * 3:
+        starts = [int(len(audio) * p) for p in (0.15, 0.45, 0.75)]
+        audio = np.concatenate([audio[s:s + window] for s in starts])
+    lang, prob, _ = model.detect_language(audio=audio, vad_filter=True, language_detection_segments=4)
+    log(f"   [Auto-Detect] Detected: {lang.upper()} ({prob:.0%} confidence)")
+    return lang
 
 
-def generate_whisper_srt(model, audio_path, language, task, out_path):
-    print(f"   [Whisper] Generating {task} ({language})...")
-    result = model.transcribe(str(audio_path), language=language, task=task, beam_size=5, verbose=False)
-    with open(out_path, "w", encoding="utf-8") as f:
-        for segment in result["segments"]:
-            start = format_timestamp(segment["start"])
-            end = format_timestamp(segment["end"])
-            text = segment["text"].strip()
-            f.write(f"{segment['id'] + 1}\n{start} --> {end}\n{text}\n\n")
-    return out_path
+def transcribe(pipeline, audio_path, language, task):
+    """Run Whisper; return a list of (start, end, text) with empty lines dropped."""
+    log(f"   [Whisper] Generating {task} ({language})...")
+    segments, _ = pipeline.transcribe(
+        str(audio_path), language=language, task=task, beam_size=5,
+        batch_size=WHISPER_BATCH_SIZE, vad_filter=True,
+        # Real per-line timestamps instead of one per ~30 s VAD chunk.
+        without_timestamps=False,
+    )
+    lines = []
+    for s in segments:
+        check_abort()
+        lines.append((s.start, s.end, s.text.strip()))
+    return [line for line in lines if line[2]]
 
 
-def parse_srt(path):
-    with open(path, "r", encoding="utf-8") as f:
-        content = f.read()
-    blocks = []
-    for raw in content.strip().split("\n\n"):
-        lines = raw.split("\n")
-        if len(lines) >= 3:
-            idx, timing = lines[0], lines[1]
-            text = " ".join(line.strip() for line in lines[2:] if line.strip())
-            blocks.append((idx, timing, text))
-    return blocks
-
-
-def write_srt(path, blocks):
-    with open(path, "w", encoding="utf-8") as f:
-        for idx, timing, text in blocks:
-            f.write(f"{idx}\n{timing}\n{text}\n\n")
-
-
-def translate_srt_offline(input_srt, output_srt):
-    print("   [Transformer] Translating EN SRT -> ES locally (batched)...")
-    tok, mdl = get_translation_model()
+def translate_lines(lines, src, tgt):
+    """Translate (start, end, text) lines locally, keeping their timings."""
+    log(f"   [Transformer] Translating {src.upper()} -> {tgt.upper()} locally (batched)...")
+    tok, mdl = get_translation_model(src, tgt)
     if mdl is None:
-        print("   [Warning] Translation model unavailable; copying source as-is.")
-        shutil.copy(str(input_srt), str(output_srt))
-        return output_srt
+        log("   [Warning] Translation model unavailable; skipping this subtitle track.")
+        return []
 
-    blocks = parse_srt(input_srt)
-    if not blocks:
-        shutil.copy(str(input_srt), str(output_srt))
-        return output_srt
+    # opus-mt tends to drop the second sentence of a line, so translate
+    # sentence by sentence and join each line back together.
+    pieces, owners = [], []
+    for n, (_, _, text) in enumerate(lines):
+        for sentence in re.split(r"(?<=[.!?…])\s+", text):
+            if sentence:
+                pieces.append(sentence)
+                owners.append(n)
 
-    texts = [b[2] for b in blocks]
     translated = []
-    batch_size = 16
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
+    batch_size = 32
+    for i in range(0, len(pieces), batch_size):
+        check_abort()
+        batch = pieces[i:i + batch_size]
         inputs = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=512).to(mdl.device)
-        out = mdl.generate(**inputs, max_length=512, num_beams=4)
+        with torch.inference_mode():
+            out = mdl.generate(**inputs, max_length=512, num_beams=4)
         translated.extend(tok.batch_decode(out, skip_special_tokens=True))
 
-    new_blocks = [(b[0], b[1], t) for b, t in zip(blocks, translated)]
-    write_srt(output_srt, new_blocks)
-    return output_srt
+    joined = [[] for _ in lines]
+    for n, text in zip(owners, translated):
+        joined[n].append(text)
+    return [(start, end, " ".join(parts)) for (start, end, _), parts in zip(lines, joined)]
 
 
-def process_video_parallel(file_path, model, output_folder, forced_lang, crf, replace_original):
+def write_srt(path, lines):
+    with open(path, "w", encoding="utf-8") as f:
+        for n, (start, end, text) in enumerate(lines, 1):
+            f.write(f"{n}\n{format_timestamp(start)} --> {format_timestamp(end)}\n{text}\n\n")
+
+
+def make_subtitles(model, pipeline, audio_path, lang, existing_langs, tmp):
+    """Build the subtitle tracks for a video; return [(srt path, tag, title)].
+
+    Wanted: the spoken language, plus English (and Spanish for English audio).
+    A language that already has a subtitle track in the file is not generated,
+    so official subtitles are never duplicated by AI ones.
+    """
+    wanted = [lang] + [t for t in ("en", "es" if lang == "en" else None) if t and t != lang]
+    todo = [code for code in wanted if lang_tag(code)[0] not in existing_langs]
+    skipped = [code for code in wanted if code not in todo]
+    if skipped:
+        log(f"   [Subtitles] Keeping the file's own {', '.join(c.upper() for c in skipped)} subtitles.")
+    if not todo:
+        return []
+
+    tracks = {}
+    source = transcribe(pipeline, audio_path, lang, "transcribe")
+    if lang in todo:
+        tracks[lang] = source
+    for target in todo:
+        if target == lang:
+            continue
+        if (lang, target) in TRANS_MODELS:
+            tracks[target] = translate_lines(source, lang, target)
+        elif target == "en":
+            # Whisper large-v3 translates any language straight to English.
+            tracks[target] = transcribe(pipeline, audio_path, lang, "translate")
+
+    out = []
+    for code in wanted:
+        lines = tracks.get(code)
+        if not lines:
+            continue
+        path = tmp / f"{code}.srt"
+        write_srt(path, lines)
+        tag, title = lang_tag(code)
+        if code != lang:
+            title += " (AI translated)"
+        else:
+            title += " (AI transcribed)"
+        out.append((path, tag, title))
+    return out
+
+
+def move_into_place(src, dest):
+    """Move src to dest without ever leaving a half-written file at dest.
+
+    The copy (which may cross filesystems) goes to a .partial name next to
+    dest; only the final rename, which is atomic, puts it at dest.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".partial")
+    shutil.move(str(src), str(partial))
+    os.replace(partial, dest)
+
+
+def process_video_parallel(file_path, input_root, model, pipeline, output_folder, forced_lang, crf, replace_original):
     filename = file_path.name
+    if not SHOW_FFMPEG_STATS:
+        _ctx.label = short_label(file_path)
 
-    if is_already_processed(file_path):
-        print(f"   [Skip] {filename} is already AV1 or tagged as processed.")
+    info = probe(file_path)
+    if not info:
+        log(f"   [Skip] {filename}: ffprobe could not read it.")
+        return
+    if is_already_processed(info):
+        log(f"   [Skip] {filename} is already AV1 or tagged as processed.")
         return
 
-    final_output_path = Path(output_folder) / f"{file_path.stem}.mkv"
-    if not replace_original and final_output_path.exists():
-        print(f"Skipping {filename} (Already exists in output folder)")
+    video_index = first_real_video_stream(info)
+    if video_index is None:
+        log(f"   [Skip] {filename}: no video stream found.")
+        return
+    streams = info.get("streams", [])
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    existing_subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+    existing_langs = {normalize_tag(s.get("tags", {}).get("language")) for s in existing_subs}
+    has_attachments = any(s.get("codec_type") == "attachment" for s in streams)
+
+    # Mirror the input folder structure so same-named files in different
+    # subfolders don't collide in the output folder.
+    rel = file_path.relative_to(input_root).with_suffix(".mkv")
+    final_output_path = Path(output_folder) / rel
+    replace_dest = file_path.with_suffix(".mkv")
+
+    if replace_original:
+        if replace_dest != file_path and replace_dest.exists():
+            log(f"   [Skip] {filename}: -r would overwrite existing {replace_dest.name}.")
+            return
+    elif final_output_path.exists():
+        log(f"Skipping {filename} (Already exists in output folder)")
         return
 
-    print(f"\n=== Processing: {filename} ===")
+    claim = (replace_dest if replace_original else final_output_path).resolve()
+    with _claimed_lock:
+        taken = claim in _claimed
+        _claimed.add(claim)
+    if taken:
+        log(f"   [Skip] {filename}: another file in this run also writes {claim.name}.")
+        return
+
+    log(f"\n=== Processing: {filename} ===")
 
     with tempfile.TemporaryDirectory(prefix="ai_vid_") as tmpdir_str:
         tmp = Path(tmpdir_str)
         audio_temp_for_ai = tmp / "audio_mono.wav"
         video_temp = tmp / "video.mkv"
         audio_opus_temp = tmp / "audio.mka"
-        eng_srt_path = None
-        spa_srt_path = None
+        muxed_temp = tmp / "muxed.mkv"
+        subtitles = []  # (srt path, ISO 639-2 tag, track title)
 
         video_process = None
         audio_process = None
@@ -193,145 +458,182 @@ def process_video_parallel(file_path, model, output_folder, forced_lang, crf, re
 
         try:
             # 1. EXTRACT AUDIO FOR AI
-            print("   [Step 1] Extracting audio for AI analysis...")
-            extract_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-err_detect", "ignore_err",
-                "-i", str(file_path),
-                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
-                str(audio_temp_for_ai),
-            ]
-            subprocess.run(extract_cmd, check=True)
+            if has_audio:
+                log("   [Step 1] Extracting audio for AI analysis...")
+                extract_cmd = FFMPEG + [
+                    "-err_detect", "ignore_err",
+                    "-i", str(file_path),
+                    "-map", "0:a:0", "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
+                    str(audio_temp_for_ai),
+                ]
+                subprocess.run(extract_cmd, check=True)
+            else:
+                log("   [Step 1] No audio stream: skipping audio and subtitles.")
 
-            print("   [Step 2] Launching Parallel Tasks:")
+            log("   [Step 2] Launching Parallel Tasks:")
 
-            # Task A: video
-            video_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stats",
+            # Task A: video (first real video stream only; cover art is skipped)
+            video_cmd = FFMPEG + (["-stats"] if SHOW_FFMPEG_STATS else []) + [
                 "-err_detect", "ignore_err",
                 "-fflags", "+genpts+discardcorrupt", "-ignore_unknown",
                 "-i", str(file_path),
-                "-map", "0:v",
+                "-map", f"0:v:{video_index}",
                 "-c:v", "libsvtav1", "-preset", CPU_PRESET, "-crf", crf,
                 "-an",
                 str(video_temp),
             ]
-            video_process = subprocess.Popen(video_cmd)
+            video_process = start_process(video_cmd)
 
-            # Task B: audio
-            audio_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-err_detect", "ignore_err",
-                "-i", str(file_path),
-                "-vn", "-c:a", "libopus", "-b:a", "128k",
-                str(audio_opus_temp),
-            ]
-            audio_process = subprocess.Popen(audio_cmd)
+            # Task B: audio (every audio track; aformat folds odd layouts such
+            # as 5.1(side) into ones libopus accepts)
+            if has_audio:
+                audio_cmd = FFMPEG + [
+                    "-err_detect", "ignore_err",
+                    "-i", str(file_path),
+                    "-map", "0:a",
+                    "-af", "aformat=channel_layouts=7.1|5.1|stereo|mono",
+                    "-c:a", "libopus", "-b:a", "128k",
+                    str(audio_opus_temp),
+                ]
+                audio_process = start_process(audio_cmd)
 
-            # Task C: AI subtitles
-            if forced_lang:
-                print(f"   [Config] Language forced to: {forced_lang.upper()}")
-                lang = forced_lang
-            else:
-                lang = detect_language(model, audio_temp_for_ai)
+                # Task C: AI subtitles (GPU; one file at a time)
+                with GPU_LOCK:
+                    check_abort()
+                    if forced_lang:
+                        log(f"   [Config] Language forced to: {forced_lang.upper()}")
+                        lang = forced_lang
+                    elif tagged_language(info, model):
+                        lang = tagged_language(info, model)
+                        log(f"   [Config] Audio track is tagged as: {lang.upper()}")
+                    else:
+                        lang = detect_language(model, audio_temp_for_ai)
+                    subtitles = make_subtitles(model, pipeline, audio_temp_for_ai, lang, existing_langs, tmp)
 
-            if lang == "en":
-                eng_srt_path = tmp / "eng.srt"
-                generate_whisper_srt(model, audio_temp_for_ai, "en", "transcribe", eng_srt_path)
-                spa_srt_path = tmp / "spa.srt"
-                translate_srt_offline(eng_srt_path, spa_srt_path)
-            elif lang == "es":
-                spa_srt_path = tmp / "spa.srt"
-                generate_whisper_srt(model, audio_temp_for_ai, "es", "transcribe", spa_srt_path)
-                eng_srt_path = tmp / "eng.srt"
-                generate_whisper_srt(model, audio_temp_for_ai, "es", "translate", eng_srt_path)
-            else:
-                print(f"   [Info] Detected {lang.upper()}. Transcribing in source language only.")
-                eng_srt_path = tmp / "src.srt"
-                generate_whisper_srt(model, audio_temp_for_ai, lang, "transcribe", eng_srt_path)
-
-            print("   [AI Task] Completed. Waiting for Video/Audio encoding to finish...")
+                log("   [AI Task] Completed. Waiting for Video/Audio encoding to finish...")
 
             video_rc = video_process.wait()
-            audio_rc = audio_process.wait()
             if video_rc != 0:
                 raise RuntimeError(f"Video encoding failed (exit code {video_rc})")
-            if audio_rc != 0:
-                raise RuntimeError(f"Audio encoding failed (exit code {audio_rc})")
+            if audio_process is not None:
+                audio_rc = audio_process.wait()
+                if audio_rc != 0:
+                    raise RuntimeError(f"Audio encoding failed (exit code {audio_rc})")
 
-            print("   [Encoding] All streams ready.")
+            log("   [Encoding] All streams ready.")
 
-            # 3. MUX
-            print("   [Step 3] Muxing final MKV...")
-            mux_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(video_temp),
-                "-i", str(audio_opus_temp),
-            ]
-            map_args = [["-map", "0:v"], ["-map", "1:a"]]
+            # 3. MUX (into the temp dir; moved into place only once it's complete)
+            log("   [Step 3] Muxing final MKV...")
+            # Original file first: its subtitles, fonts, chapters and tags are kept.
+            inputs = [file_path, video_temp]
+            maps = ["-map", "1:v"]
+            if audio_process is not None:
+                inputs.append(audio_opus_temp)
+                maps += ["-map", f"{len(inputs) - 1}:a"]
+
             sub_options = []
-            stream_idx = 2
-            sub_idx = 0
+            out_sub = 0
+            for i, s in enumerate(existing_subs):
+                maps += ["-map", f"0:s:{i}"]
+                # MP4 text subtitles can't be copied into MKV as-is.
+                codec = "srt" if s.get("codec_name") == "mov_text" else "copy"
+                sub_options += [f"-c:s:{out_sub}", codec]
+                out_sub += 1
+            if has_attachments:
+                maps += ["-map", "0:t"]
+                sub_options += ["-c:t", "copy"]
 
-            if eng_srt_path and Path(eng_srt_path).exists():
-                mux_cmd += ["-i", str(eng_srt_path)]
-                map_args.append(["-map", str(stream_idx)])
-                sub_options += [f"-c:s:{sub_idx}", "srt", f"-metadata:s:s:{sub_idx}", "language=eng"]
-                stream_idx += 1
-                sub_idx += 1
+            for srt, tag, title in subtitles:
+                inputs.append(srt)
+                maps += ["-map", str(len(inputs) - 1)]
+                sub_options += [
+                    f"-c:s:{out_sub}", "srt",
+                    f"-metadata:s:s:{out_sub}", f"language={tag}",
+                    f"-metadata:s:s:{out_sub}", f"title={title}",
+                ]
+                out_sub += 1
 
-            if spa_srt_path and Path(spa_srt_path).exists():
-                mux_cmd += ["-i", str(spa_srt_path)]
-                map_args.append(["-map", str(stream_idx)])
-                sub_options += [f"-c:s:{sub_idx}", "srt", f"-metadata:s:s:{sub_idx}", "language=spa"]
-                stream_idx += 1
-                sub_idx += 1
-
-            for m in map_args:
-                mux_cmd += m
-
+            mux_cmd = list(FFMPEG)
+            for inp in inputs:
+                mux_cmd += ["-i", str(inp)]
+            mux_cmd += maps
+            mux_cmd += ["-map_metadata", "0", "-map_chapters", "0"]
             mux_cmd += ["-c:v", "copy", "-c:a", "copy"]
             mux_cmd += sub_options
-            mux_cmd += ["-metadata", "comment=AI_PROCESSED", str(final_output_path)]
+            mux_cmd += ["-metadata", "comment=AI_PROCESSED", str(muxed_temp)]
 
             subprocess.run(mux_cmd, check=True)
 
-            if final_output_path.exists() and final_output_path.stat().st_size > 0:
-                print("   [Success] Intermediate file created.")
-                success = True
+            if not (muxed_temp.exists() and muxed_temp.stat().st_size > 0):
+                raise RuntimeError("Muxing produced no output.")
+
+            # 4. VERIFY: ignore_err/discardcorrupt can let a truncated encode
+            # exit with code 0, so compare durations.
+            src_dur = probe_duration(file_path)
+            out_dur = probe_duration(muxed_temp)
+            if src_dur is None or out_dur is None:
+                verified = False
+                log("   [Warning] Could not read durations to verify the output.")
             else:
-                print("   [Error] Muxing produced no output.")
+                verified = durations_match(src_dur, out_dur)
+                if not verified:
+                    log(f"   [Warning] Duration mismatch: source {src_dur:.1f}s, output {out_dur:.1f}s.")
+
+            # 5. PLACE THE RESULT
+            if replace_original and verified:
+                # Stage the new file next to the original first, so the
+                # original is only deleted once its replacement is on that disk.
+                log("   [Replace] Overwriting original file...")
+                staged = replace_dest.with_name(f".{replace_dest.name}.ai_vid_tmp")
+                shutil.move(str(muxed_temp), str(staged))
+                try:
+                    os.remove(file_path)
+                    os.replace(staged, replace_dest)
+                except Exception as e:
+                    log(f"   [CRITICAL ERROR] Replace failed ({e}). New file is at: {staged}")
+                    raise
+                log(f"   [Done] Replaced: {replace_dest}")
+            else:
+                if replace_original:
+                    log("   [Replace] Not verified: original kept, new file saved to the output folder.")
+                move_into_place(muxed_temp, final_output_path)
+                log(f"   [Success] Saved: {final_output_path}")
+            success = True
 
         except subprocess.CalledProcessError as e:
-            print(f"   [Error] ffmpeg step failed: {e}")
+            log(f"   [Error] ffmpeg step failed: {e}")
         except Exception as e:
-            print(f"Error occurred: {e}")
+            log(f"Error occurred: {e}")
         finally:
             for p in (video_process, audio_process):
-                if p is not None and p.poll() is None:
-                    p.kill()
+                stop_process(p)
 
-        # --- REPLACE LOGIC ---
-        if success and replace_original:
-            try:
-                print("   [Replace] Overwriting original file...")
-                final_dest = file_path.with_suffix(".mkv")
-                if final_dest.resolve() == file_path.resolve():
-                    temp_swap = final_dest.with_suffix(".mkv.tmp")
-                    shutil.move(str(final_output_path), str(temp_swap))
-                    os.remove(file_path)
-                    shutil.move(str(temp_swap), str(final_dest))
-                else:
-                    os.remove(file_path)
-                    shutil.move(str(final_output_path), str(final_dest))
-                print(f"   [Done] Replaced: {final_dest}")
-            except Exception as e:
-                print(f"   [CRITICAL ERROR] Replace failed ({e}). New file saved at: {final_output_path}")
+        if not success:
+            log(f"   [Failed] {filename}: nothing was written; it will be retried next run.")
+
+
+def find_videos(input_path, output_folder):
+    output_resolved = Path(output_folder).resolve()
+    found = []
+    for p in sorted(input_path.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        # Don't re-process our own output when it lives inside the input folder.
+        if output_resolved in p.resolve().parents:
+            continue
+        found.append(p)
+    return found
+
+
+def load_whisper():
+    print(f"Loading Whisper '{MODEL_SIZE}' model (faster-whisper, {DEVICE})...")
+    compute_type = "float16" if DEVICE == "cuda" else "int8"
+    model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=compute_type)
+    return model, BatchedInferencePipeline(model=model)
 
 
 if __name__ == "__main__":
     args = parse_arguments()
-    os.makedirs(args.output, exist_ok=True)
 
     input_path = Path(args.input)
     if not input_path.exists():
@@ -341,35 +643,58 @@ if __name__ == "__main__":
     print("=" * 60)
     if args.replace:
         print("[Mode] REPLACE (-r enabled)")
-        print("  - A new .mkv is encoded into the output folder first.")
-        print("  - On success, the ORIGINAL FILE IS DELETED.")
-        print("  - The new .mkv is then moved next to where the original")
-        print("    lived, using the same name with an .mkv extension.")
-        print(f"  - Output folder ('{args.output}') is used as scratch only.")
+        print("  - Each video is encoded and checked (duration must match).")
+        print("  - On success, the new .mkv is placed next to the original")
+        print("    and the ORIGINAL FILE IS DELETED.")
+        print("  - If the check fails, the original is kept and the new file")
+        print(f"    goes to the output folder ('{args.output}').")
+        print("  - Skipped if a different file already has the .mkv name.")
     else:
         print("[Mode] SAFE (no -r)")
-        print("  - A new .mkv is written to the output folder.")
+        print("  - A new .mkv is written to the output folder,")
+        print("    keeping the input's subfolder structure.")
         print(f"  - Output folder: '{args.output}'")
         print("  - The ORIGINAL FILE IS NOT TOUCHED.")
         print("  - If an output file already exists, that input is skipped.")
     print("=" * 60)
 
-    print(f"Loading Whisper '{MODEL_SIZE}' model...")
-    model = whisper.load_model(MODEL_SIZE, device="cuda" if torch.cuda.is_available() else "cpu")
-
-    files_to_process = []
     if input_path.is_file():
-        files_to_process.append(input_path)
-    elif input_path.is_dir():
-        for ext in ["*.mp4", "*.mkv", "*.avi", "*.mov"]:
-            files_to_process.extend(input_path.rglob(ext))
+        input_root = input_path.parent
+        files_to_process = [input_path]
+    else:
+        input_root = input_path
+        files_to_process = find_videos(input_path, args.output)
 
     print(f"Found {len(files_to_process)} files to process.")
+    if not files_to_process:
+        sys.exit(0)
+
+    os.makedirs(args.output, exist_ok=True)
+
+    model, pipeline = load_whisper()
+    if args.language and args.language not in model.supported_languages:
+        print(f"Error: '{args.language}' is not a language Whisper knows.")
+        sys.exit(1)
+
+    jobs = min(args.jobs, len(files_to_process))
+    SHOW_FFMPEG_STATS = jobs == 1
+    if jobs > 1:
+        print(f"Converting {jobs} files at a time.")
+
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    futures = [
+        pool.submit(process_video_parallel, video, input_root, model, pipeline, args.output,
+                    args.language, args.crf, args.replace)
+        for video in files_to_process
+    ]
     try:
-        for video in files_to_process:
-            process_video_parallel(video, model, args.output, args.language, args.crf, args.replace)
+        for f in futures:
+            f.result()
     except KeyboardInterrupt:
         print("\n\n[User Abort] Stopping...")
-    finally:
-        os.system("stty sane")
-        print("\n[System] Terminal reset complete.")
+        # Don't start queued files; kill running encodes so the files in
+        # progress fail fast and clean up their temp folders.
+        _abort.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        kill_all_processes()
+    pool.shutdown(wait=True)
