@@ -13,6 +13,12 @@ import torch
 from pathlib import Path
 from faster_whisper import WhisperModel, BatchedInferencePipeline, decode_audio
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+from transformers.utils import logging as hf_logging
+
+# The translation models print a long loading bar and harmless weight-tying
+# warnings; they bury the script's own output.
+hf_logging.set_verbosity_error()
+hf_logging.disable_progress_bar()
 
 # --- DEFAULTS ---
 DEFAULT_OUTPUT = "converted_videos"
@@ -179,6 +185,9 @@ def parse_arguments():
                         help="Force the spoken language (Whisper code, e.g. en, es, ja).")
     parser.add_argument("--crf", type=str, default=DEFAULT_CRF, help="Quality (lower is better).")
     parser.add_argument("-r", "--replace", action="store_true", help="Overwrite original file on success.")
+    parser.add_argument("--subs-only", action="store_true",
+                        help="Only add missing AI subtitles; copy video and audio without re-encoding. "
+                             "Works on files that are already converted.")
     parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS,
                         help=f"Files to convert at the same time (default {DEFAULT_JOBS}).")
     args = parser.parse_args()
@@ -341,47 +350,115 @@ def write_srt(path, lines):
             f.write(f"{n}\n{format_timestamp(start)} --> {format_timestamp(end)}\n{text}\n\n")
 
 
-def make_subtitles(model, pipeline, audio_path, lang, existing_langs, tmp):
-    """Build the subtitle tracks for a video; return [(srt path, tag, title)].
+AI_TITLE_MARK = "(AI "
+TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+_SRT_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
 
-    Wanted: the spoken language, plus English (and Spanish for English audio).
-    A language that already has a subtitle track in the file is not generated,
-    so official subtitles are never duplicated by AI ones.
+
+def is_ai_track(stream):
+    return AI_TITLE_MARK in (stream.get("tags", {}).get("title") or "")
+
+
+def ai_track_langs(existing_subs):
+    """ISO 639-2 tags of subtitle tracks this script added on an earlier run."""
+    return {normalize_tag(s.get("tags", {}).get("language")) for s in existing_subs if is_ai_track(s)}
+
+
+def human_english_sub(existing_subs):
+    """Index (among subtitle streams) of the file's own full English text track, if any."""
+    for i, s in enumerate(existing_subs):
+        if (normalize_tag(s.get("tags", {}).get("language")) == "eng"
+                and s.get("codec_name") in TEXT_SUB_CODECS
+                and not is_ai_track(s)
+                and not s.get("disposition", {}).get("forced", 0)):
+            return i
+    return None
+
+
+def read_sub_track(file_path, sub_index, tmp):
+    """Extract a text subtitle track as (start, end, text) lines, formatting removed."""
+    srt = tmp / f"existing_{sub_index}.srt"
+    subprocess.run(FFMPEG + ["-i", str(file_path), "-map", f"0:s:{sub_index}", "-f", "srt", str(srt)], check=True)
+    lines = []
+    for block in re.split(r"\n\s*\n", srt.read_text(encoding="utf-8", errors="replace").replace("\r", "")):
+        rows = block.strip().split("\n")
+        for n, row in enumerate(rows):
+            m = _SRT_TIME.search(row)
+            if not m:
+                continue
+            g = [int(x) for x in m.groups()]
+            start = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
+            end = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
+            text = " ".join(rows[n + 1:])
+            text = re.sub(r"<[^>]+>|\{[^}]*\}", "", text).replace("\\N", " ")
+            text = re.sub(r"\s+", " ", text).strip()
+            if text:
+                lines.append((start, end, text))
+            break
+    return lines
+
+
+def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp):
+    """Build AI subtitle tracks for a video; return [(srt path, tag, title)].
+
+    Every file gets the spoken language, English and Spanish. The file's own
+    tracks are always kept; a language is only skipped when an AI track for
+    it was already added on an earlier run. Spanish is translated from the
+    file's own English subtitles when it has them (human-written, so the best
+    source), otherwise from the AI English.
     """
-    wanted = [lang] + [t for t in ("en", "es" if lang == "en" else None) if t and t != lang]
-    todo = [code for code in wanted if lang_tag(code)[0] not in existing_langs]
-    skipped = [code for code in wanted if code not in todo]
-    if skipped:
-        log(f"   [Subtitles] Keeping the file's own {', '.join(c.upper() for c in skipped)} subtitles.")
+    wanted = list(dict.fromkeys([lang, "en", "es"]))
+    done = ai_track_langs(existing_subs)
+    todo = [code for code in wanted if lang_tag(code)[0] not in done]
+    if len(todo) < len(wanted):
+        skipped = [c.upper() for c in wanted if c not in todo]
+        log(f"   [Subtitles] Already has AI {', '.join(skipped)} subtitles.")
     if not todo:
         return []
 
-    tracks = {}
-    source = transcribe(pipeline, audio_path, lang, "transcribe")
-    if lang in todo:
-        tracks[lang] = source
-    for target in todo:
-        if target == lang:
-            continue
-        if (lang, target) in TRANS_MODELS:
-            tracks[target] = translate_lines(source, lang, target)
-        elif target == "en":
-            # Whisper large-v3 translates any language straight to English.
-            tracks[target] = transcribe(pipeline, audio_path, lang, "translate")
+    cache = {}
+
+    def source():
+        if "source" not in cache:
+            cache["source"] = transcribe(pipeline, audio_path, lang, "transcribe")
+        return cache["source"]
+
+    def english():
+        if "en" not in cache:
+            if lang == "en":
+                cache["en"] = source()
+            elif (lang, "en") in TRANS_MODELS:
+                cache["en"] = translate_lines(source(), lang, "en")
+            else:
+                # Whisper large-v3 translates any language straight to English.
+                cache["en"] = transcribe(pipeline, audio_path, lang, "translate")
+        return cache["en"]
+
+    def spanish():
+        if lang == "es":
+            return source(), "AI transcribed"
+        human = human_english_sub(existing_subs)
+        if human is not None:
+            lines = read_sub_track(file_path, human, tmp)
+            if lines:
+                log("   [Subtitles] Translating the file's own English subtitles to Spanish.")
+                return translate_lines(lines, "en", "es"), "AI translated from English subs"
+        return translate_lines(english(), "en", "es"), "AI translated"
 
     out = []
-    for code in wanted:
-        lines = tracks.get(code)
+    for code in todo:
+        if code == lang:
+            lines, note = source(), "AI transcribed"
+        elif code == "en":
+            lines, note = english(), "AI translated"
+        else:
+            lines, note = spanish()
         if not lines:
             continue
         path = tmp / f"{code}.srt"
         write_srt(path, lines)
-        tag, title = lang_tag(code)
-        if code != lang:
-            title += " (AI translated)"
-        else:
-            title += " (AI transcribed)"
-        out.append((path, tag, title))
+        tag, name = lang_tag(code)
+        out.append((path, tag, f"{name} ({note})"))
     return out
 
 
@@ -397,7 +474,8 @@ def move_into_place(src, dest):
     os.replace(partial, dest)
 
 
-def process_video_parallel(file_path, input_root, model, pipeline, output_folder, forced_lang, crf, replace_original):
+def process_video_parallel(file_path, input_root, model, pipeline, output_folder, forced_lang, crf,
+                           replace_original, subs_only=False):
     filename = file_path.name
     if not SHOW_FFMPEG_STATS:
         _ctx.label = short_label(file_path)
@@ -406,8 +484,8 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
     if not info:
         log(f"   [Skip] {filename}: ffprobe could not read it.")
         return
-    if is_already_processed(info):
-        log(f"   [Skip] {filename} is already AV1 or tagged as processed.")
+    if not subs_only and is_already_processed(info):
+        log(f"   [Skip] {filename} is already AV1 or tagged as processed (use --subs-only to add subtitles).")
         return
 
     video_index = first_real_video_stream(info)
@@ -417,8 +495,10 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
     streams = info.get("streams", [])
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
     existing_subs = [s for s in streams if s.get("codec_type") == "subtitle"]
-    existing_langs = {normalize_tag(s.get("tags", {}).get("language")) for s in existing_subs}
     has_attachments = any(s.get("codec_type") == "attachment" for s in streams)
+    if subs_only and not has_audio:
+        log(f"   [Skip] {filename}: no audio, so no subtitles to make.")
+        return
 
     # Mirror the input folder structure so same-named files in different
     # subfolders don't collide in the output folder.
@@ -470,23 +550,24 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
             else:
                 log("   [Step 1] No audio stream: skipping audio and subtitles.")
 
-            log("   [Step 2] Launching Parallel Tasks:")
+            if not subs_only:
+                log("   [Step 2] Launching Parallel Tasks:")
 
-            # Task A: video (first real video stream only; cover art is skipped)
-            video_cmd = FFMPEG + (["-stats"] if SHOW_FFMPEG_STATS else []) + [
-                "-err_detect", "ignore_err",
-                "-fflags", "+genpts+discardcorrupt", "-ignore_unknown",
-                "-i", str(file_path),
-                "-map", f"0:v:{video_index}",
-                "-c:v", "libsvtav1", "-preset", CPU_PRESET, "-crf", crf,
-                "-an",
-                str(video_temp),
-            ]
-            video_process = start_process(video_cmd)
+                # Task A: video (first real video stream only; cover art is skipped)
+                video_cmd = FFMPEG + (["-stats"] if SHOW_FFMPEG_STATS else []) + [
+                    "-err_detect", "ignore_err",
+                    "-fflags", "+genpts+discardcorrupt", "-ignore_unknown",
+                    "-i", str(file_path),
+                    "-map", f"0:v:{video_index}",
+                    "-c:v", "libsvtav1", "-preset", CPU_PRESET, "-crf", crf,
+                    "-an",
+                    str(video_temp),
+                ]
+                video_process = start_process(video_cmd)
 
             # Task B: audio (every audio track; aformat folds odd layouts such
             # as 5.1(side) into ones libopus accepts)
-            if has_audio:
+            if has_audio and not subs_only:
                 audio_cmd = FFMPEG + [
                     "-err_detect", "ignore_err",
                     "-i", str(file_path),
@@ -497,6 +578,7 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 ]
                 audio_process = start_process(audio_cmd)
 
+            if has_audio:
                 # Task C: AI subtitles (GPU; one file at a time)
                 with GPU_LOCK:
                     check_abort()
@@ -508,28 +590,39 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                         log(f"   [Config] Audio track is tagged as: {lang.upper()}")
                     else:
                         lang = detect_language(model, audio_temp_for_ai)
-                    subtitles = make_subtitles(model, pipeline, audio_temp_for_ai, lang, existing_langs, tmp)
+                    subtitles = make_subtitles(pipeline, audio_temp_for_ai, lang, file_path, existing_subs, tmp)
 
-                log("   [AI Task] Completed. Waiting for Video/Audio encoding to finish...")
+                if subs_only and not subtitles:
+                    log(f"   [Skip] {filename}: no subtitles to add.")
+                    success = True
+                    return
 
-            video_rc = video_process.wait()
-            if video_rc != 0:
-                raise RuntimeError(f"Video encoding failed (exit code {video_rc})")
-            if audio_process is not None:
-                audio_rc = audio_process.wait()
-                if audio_rc != 0:
-                    raise RuntimeError(f"Audio encoding failed (exit code {audio_rc})")
+                if not subs_only:
+                    log("   [AI Task] Completed. Waiting for Video/Audio encoding to finish...")
 
-            log("   [Encoding] All streams ready.")
+            if not subs_only:
+                video_rc = video_process.wait()
+                if video_rc != 0:
+                    raise RuntimeError(f"Video encoding failed (exit code {video_rc})")
+                if audio_process is not None:
+                    audio_rc = audio_process.wait()
+                    if audio_rc != 0:
+                        raise RuntimeError(f"Audio encoding failed (exit code {audio_rc})")
+                log("   [Encoding] All streams ready.")
 
             # 3. MUX (into the temp dir; moved into place only once it's complete)
             log("   [Step 3] Muxing final MKV...")
             # Original file first: its subtitles, fonts, chapters and tags are kept.
-            inputs = [file_path, video_temp]
-            maps = ["-map", "1:v"]
-            if audio_process is not None:
-                inputs.append(audio_opus_temp)
-                maps += ["-map", f"{len(inputs) - 1}:a"]
+            if subs_only:
+                # Video and audio copied untouched from the original.
+                inputs = [file_path]
+                maps = ["-map", "0:v", "-map", "0:a"]
+            else:
+                inputs = [file_path, video_temp]
+                maps = ["-map", "1:v"]
+                if audio_process is not None:
+                    inputs.append(audio_opus_temp)
+                    maps += ["-map", f"{len(inputs) - 1}:a"]
 
             sub_options = []
             out_sub = 0
@@ -560,7 +653,11 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
             mux_cmd += ["-map_metadata", "0", "-map_chapters", "0"]
             mux_cmd += ["-c:v", "copy", "-c:a", "copy"]
             mux_cmd += sub_options
-            mux_cmd += ["-metadata", "comment=AI_PROCESSED", str(muxed_temp)]
+            if not subs_only:
+                # Only mark files whose video was actually converted, so a
+                # later normal run still converts a --subs-only file.
+                mux_cmd += ["-metadata", "comment=AI_PROCESSED"]
+            mux_cmd += [str(muxed_temp)]
 
             subprocess.run(mux_cmd, check=True)
 
@@ -656,6 +753,9 @@ if __name__ == "__main__":
         print(f"  - Output folder: '{args.output}'")
         print("  - The ORIGINAL FILE IS NOT TOUCHED.")
         print("  - If an output file already exists, that input is skipped.")
+    if args.subs_only:
+        print("[Subtitles only] Video and audio are copied, not re-encoded;")
+        print("  only missing AI subtitle tracks are added.")
     print("=" * 60)
 
     if input_path.is_file():
@@ -684,7 +784,7 @@ if __name__ == "__main__":
     pool = ThreadPoolExecutor(max_workers=jobs)
     futures = [
         pool.submit(process_video_parallel, video, input_root, model, pipeline, args.output,
-                    args.language, args.crf, args.replace)
+                    args.language, args.crf, args.replace, args.subs_only)
         for video in files_to_process
     ]
     try:
