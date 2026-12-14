@@ -511,6 +511,15 @@ def opus_bitrates(streams):
     return opts
 
 
+def source_fingerprint(path):
+    """(size, mtime) of a file, or None if it's gone: tells us if it changed under us."""
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
 def move_into_place(src, dest):
     """Move src to dest without ever leaving a half-written file at dest.
 
@@ -528,6 +537,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
     filename = file_path.name
     if not SHOW_FFMPEG_STATS:
         _ctx.label = short_label(file_path)
+
+    # The library may be reorganised while a long run is going: a file listed
+    # at the start can be gone (or moved) by the time its turn comes.
+    if not file_path.exists():
+        log(f"   [Skip] {filename}: no longer exists (moved or deleted since the run started).")
+        return
+    source_stamp = source_fingerprint(file_path)
 
     info = probe(file_path)
     if not info:
@@ -663,6 +679,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                         raise RuntimeError(f"Audio encoding failed (exit code {audio_rc})")
                 log("   [Encoding] All streams ready.")
 
+            # The original is read again for its subtitles/chapters: stop here if it
+            # was moved, changed or deleted while we were encoding.
+            if source_fingerprint(file_path) != source_stamp:
+                log(f"   [Skip] {filename}: moved, changed or deleted during conversion; result discarded.")
+                success = True
+                return
+
             # 3. MUX (into the temp dir; moved into place only once it's complete)
             log("   [Step 3] Muxing final MKV...")
             # Original file first: its subtitles, fonts, chapters and tags are kept.
@@ -729,7 +752,12 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 if not verified:
                     log(f"   [Warning] Duration mismatch: source {src_dur:.1f}s, output {out_dur:.1f}s.")
 
-            # 5. PLACE THE RESULT
+            # 5. PLACE THE RESULT, but only if the source is still where it was
+            # and unchanged; otherwise the library changed under us mid-conversion.
+            if source_fingerprint(file_path) != source_stamp:
+                log(f"   [Skip] {filename}: moved, changed or deleted during conversion; result discarded.")
+                success = True     # nothing to retry here; temp files are cleaned up below
+                return
             if replace_original and verified:
                 # Stage the new file next to the original first, so the
                 # original is only deleted once its replacement is on that disk.
@@ -738,6 +766,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 shutil.move(str(muxed_temp), str(staged))
                 try:
                     os.remove(file_path)
+                except FileNotFoundError:
+                    # Removed in the instant between the check above and now: drop our staged copy.
+                    staged.unlink(missing_ok=True)
+                    log(f"   [Skip] {filename}: deleted just before replacing; result discarded.")
+                    success = True
+                    return
+                try:
                     os.replace(staged, replace_dest)
                 except Exception as e:
                     log(f"   [CRITICAL ERROR] Replace failed ({e}). New file is at: {staged}")
