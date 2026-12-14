@@ -691,6 +691,12 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
         if replace_dest != file_path and replace_dest.exists():
             log(f"   [Skip] {filename}: -r would overwrite existing {replace_dest.name}.")
             return
+        # An earlier run converted this but couldn't verify it (e.g. frames lost to
+        # damage in the source) and kept the original: don't redo it every pass.
+        if final_output_path.exists():
+            log(f"   [Skip] {filename}: an unverified conversion is waiting in {final_output_path.parent}; "
+                "review it there.")
+            return
     elif final_output_path.exists():
         log(f"Skipping {filename} (Already exists in output folder)")
         return
