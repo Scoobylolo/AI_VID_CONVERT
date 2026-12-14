@@ -179,7 +179,8 @@ def get_translation_model(src, tgt):
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description="AI Video Dubbing & Format Converter")
-    parser.add_argument("-i", "--input", type=str, required=True, help="Path to video file or folder.")
+    parser.add_argument("-i", "--input", type=str, nargs="+", required=True,
+                        help="One or more video files or folders.")
     parser.add_argument("-o", "--output", type=str, default=DEFAULT_OUTPUT, help="Output folder path.")
     parser.add_argument("-l", "--language", type=str, default=None,
                         help="Force the spoken language (Whisper code, e.g. en, es, ja).")
@@ -355,21 +356,30 @@ TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
 _SRT_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
 
 
-def is_ai_track(stream):
-    return AI_TITLE_MARK in (stream.get("tags", {}).get("title") or "")
+def is_ai_track(stream, legacy=False):
+    """True for subtitle tracks this script made.
+
+    legacy: the file was converted by the old version of this script, which
+    dropped the file's own subtitles and added untitled SRT tracks; so any
+    untitled SRT track in such a file is an AI one.
+    """
+    title = stream.get("tags", {}).get("title") or ""
+    if AI_TITLE_MARK in title:
+        return True
+    return legacy and not title and stream.get("codec_name") == "subrip"
 
 
-def ai_track_langs(existing_subs):
+def ai_track_langs(existing_subs, legacy=False):
     """ISO 639-2 tags of subtitle tracks this script added on an earlier run."""
-    return {normalize_tag(s.get("tags", {}).get("language")) for s in existing_subs if is_ai_track(s)}
+    return {normalize_tag(s.get("tags", {}).get("language")) for s in existing_subs if is_ai_track(s, legacy)}
 
 
-def human_english_sub(existing_subs):
+def human_english_sub(existing_subs, legacy=False):
     """Index (among subtitle streams) of the file's own full English text track, if any."""
     for i, s in enumerate(existing_subs):
         if (normalize_tag(s.get("tags", {}).get("language")) == "eng"
                 and s.get("codec_name") in TEXT_SUB_CODECS
-                and not is_ai_track(s)
+                and not is_ai_track(s, legacy)
                 and not s.get("disposition", {}).get("forced", 0)):
             return i
     return None
@@ -398,7 +408,7 @@ def read_sub_track(file_path, sub_index, tmp):
     return lines
 
 
-def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp):
+def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp, legacy=False):
     """Build AI subtitle tracks for a video; return [(srt path, tag, title)].
 
     Every file gets the spoken language, English and Spanish. The file's own
@@ -408,7 +418,7 @@ def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp):
     source), otherwise from the AI English.
     """
     wanted = list(dict.fromkeys([lang, "en", "es"]))
-    done = ai_track_langs(existing_subs)
+    done = ai_track_langs(existing_subs, legacy)
     todo = [code for code in wanted if lang_tag(code)[0] not in done]
     if len(todo) < len(wanted):
         skipped = [c.upper() for c in wanted if c not in todo]
@@ -437,7 +447,7 @@ def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp):
     def spanish():
         if lang == "es":
             return source(), "AI transcribed"
-        human = human_english_sub(existing_subs)
+        human = human_english_sub(existing_subs, legacy)
         if human is not None:
             lines = read_sub_track(file_path, human, tmp)
             if lines:
@@ -460,6 +470,17 @@ def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp):
         tag, name = lang_tag(code)
         out.append((path, tag, f"{name} ({note})"))
     return out
+
+
+def opus_bitrates(streams):
+    """Per-track Opus bitrate options: 128k is fine for stereo, thin for surround."""
+    opts = []
+    audio = [st for st in streams if st.get("codec_type") == "audio"]
+    for k, st in enumerate(audio):
+        ch = st.get("channels") or 2
+        kbps = {1: 64, 2: 128, 6: 320, 8: 448}.get(ch, min(64 * ch, 512))
+        opts += [f"-b:a:{k}", f"{kbps}k"]
+    return opts
 
 
 def move_into_place(src, dest):
@@ -496,6 +517,10 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
     existing_subs = [s for s in streams if s.get("codec_type") == "subtitle"]
     has_attachments = any(s.get("codec_type") == "attachment" for s in streams)
+    # Converted by the old version of this script (see is_ai_track).
+    format_tags = {k.lower(): v for k, v in info.get("format", {}).get("tags", {}).items()}
+    legacy = (format_tags.get("comment") == "AI_PROCESSED"
+              and not any(is_ai_track(s) for s in existing_subs))
     if subs_only and not has_audio:
         log(f"   [Skip] {filename}: no audio, so no subtitles to make.")
         return
@@ -573,7 +598,7 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                     "-i", str(file_path),
                     "-map", "0:a",
                     "-af", "aformat=channel_layouts=7.1|5.1|stereo|mono",
-                    "-c:a", "libopus", "-b:a", "128k",
+                    "-c:a", "libopus", *opus_bitrates(streams),
                     str(audio_opus_temp),
                 ]
                 audio_process = start_process(audio_cmd)
@@ -590,7 +615,7 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                         log(f"   [Config] Audio track is tagged as: {lang.upper()}")
                     else:
                         lang = detect_language(model, audio_temp_for_ai)
-                    subtitles = make_subtitles(pipeline, audio_temp_for_ai, lang, file_path, existing_subs, tmp)
+                    subtitles = make_subtitles(pipeline, audio_temp_for_ai, lang, file_path, existing_subs, tmp, legacy)
 
                 if subs_only and not subtitles:
                     log(f"   [Skip] {filename}: no subtitles to add.")
@@ -732,9 +757,10 @@ def load_whisper():
 if __name__ == "__main__":
     args = parse_arguments()
 
-    input_path = Path(args.input)
-    if not input_path.exists():
-        print(f"Error: Input '{args.input}' not found.")
+    input_paths = [Path(p) for p in args.input]
+    missing = [str(p) for p in input_paths if not p.exists()]
+    if missing:
+        print(f"Error: Input not found: {', '.join(missing)}")
         sys.exit(1)
 
     print("=" * 60)
@@ -758,12 +784,19 @@ if __name__ == "__main__":
         print("  only missing AI subtitle tracks are added.")
     print("=" * 60)
 
-    if input_path.is_file():
-        input_root = input_path.parent
-        files_to_process = [input_path]
-    else:
-        input_root = input_path
-        files_to_process = find_videos(input_path, args.output)
+    # (file, the folder its output path is mirrored from)
+    work, seen = [], set()
+    for input_path in input_paths:
+        if input_path.is_file():
+            found, root = [input_path], input_path.parent
+        else:
+            found, root = find_videos(input_path, args.output), input_path
+        for video in found:
+            key = video.resolve()
+            if key not in seen:
+                seen.add(key)
+                work.append((video, root))
+    files_to_process = [video for video, _ in work]
 
     print(f"Found {len(files_to_process)} files to process.")
     if not files_to_process:
@@ -785,7 +818,7 @@ if __name__ == "__main__":
     futures = [
         pool.submit(process_video_parallel, video, input_root, model, pipeline, args.output,
                     args.language, args.crf, args.replace, args.subs_only)
-        for video in files_to_process
+        for video, input_root in work
     ]
     try:
         for f in futures:
