@@ -267,18 +267,46 @@ def durations_match(source, output):
     return abs(source - output) <= tolerance
 
 
+_DUB_WORDS = re.compile(r"\b(dub|dubbed|mvo|dvo|avo|voice[- ]?over|commentary)\b", re.IGNORECASE)
+
+
+def speech_track(info):
+    """Index (among audio streams) of the track to make subtitles from.
+
+    Many releases put a dub first or even mark it default, so prefer the
+    original-language track: flagged original, then titled "Original", then
+    the default track unless it's a dub/voice-over, then the first non-dub.
+    """
+    audio = [s for s in info.get("streams", []) if s.get("codec_type") == "audio"]
+    if not audio:
+        return None
+    title = lambda s: s.get("tags", {}).get("title") or ""
+    disp = lambda s: s.get("disposition", {})
+    for test in (
+        lambda s: disp(s).get("original"),
+        lambda s: re.search(r"\boriginal\b", title(s), re.IGNORECASE) and not _DUB_WORDS.search(title(s)),
+        lambda s: disp(s).get("default") and not disp(s).get("dub") and not _DUB_WORDS.search(title(s)),
+        lambda s: not disp(s).get("dub") and not _DUB_WORDS.search(title(s)),
+    ):
+        for k, s in enumerate(audio):
+            if test(s):
+                return k
+    return 0
+
+
 def tagged_language(info, model):
-    """Whisper code from the first audio track's language tag, if it has a usable one."""
-    for s in info.get("streams", []):
-        if s.get("codec_type") == "audio":
-            tag = (s.get("tags", {}).get("language") or "").lower()
-            tag = ISO_639_2_B.get(tag, tag)
-            if tag in model.supported_languages:
-                return tag
-            for code, (iso, _) in LANGUAGES.items():
-                if iso == tag:
-                    return code
-            return None
+    """Whisper code from the speech track's language tag, if it has a usable one."""
+    k = speech_track(info)
+    if k is None:
+        return None
+    s = [st for st in info.get("streams", []) if st.get("codec_type") == "audio"][k]
+    tag = (s.get("tags", {}).get("language") or "").lower()
+    tag = ISO_639_2_B.get(tag, tag)
+    if tag in model.supported_languages:
+        return tag
+    for code, (iso, _) in LANGUAGES.items():
+        if iso == tag:
+            return code
     return None
 
 
@@ -568,7 +596,7 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 extract_cmd = FFMPEG + [
                     "-err_detect", "ignore_err",
                     "-i", str(file_path),
-                    "-map", "0:a:0", "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
+                    "-map", f"0:a:{speech_track(info)}", "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
                     str(audio_temp_for_ai),
                 ]
                 subprocess.run(extract_cmd, check=True)

@@ -121,10 +121,22 @@ def process_video_parallel(file_path, *args, **kwargs):
         duration=conv.probe_duration(file_path),
         start=now(),
     )
+    wall_start = time.time()
     try:
         return _process(file_path, *args, **kwargs)
     finally:
-        files[_ctx.label]["end"] = now()
+        info = files[_ctx.label]
+        info["end"] = now()
+        # With -r the result replaces the original as <name>.mkv instead of
+        # going through move_into_place, so look for it there.
+        out = info.get("output")
+        if out is None:
+            in_place = file_path.with_suffix(".mkv")
+            if in_place.exists() and in_place.stat().st_mtime >= wall_start:
+                out = info["output"] = in_place
+        if out is not None and out.exists():
+            info["output_size"] = out.stat().st_size
+            info["output_duration"] = conv.probe_duration(out)
 
 
 conv.process_video_parallel = process_video_parallel
@@ -209,15 +221,17 @@ def report():
         if "end" not in info or not steps.get(label):
             continue
         took = info["end"] - info["start"]
-        out = info.get("output")
-        out_size = out.stat().st_size if out and out.exists() else None
+        out_size = info.get("output_size")
+        out_dur = info.get("output_duration")
         change = f"{(out_size / info['source_size'] - 1) * 100:+.0f}%" if out_size else "-"
+        diff = f"{out_dur - info['duration']:+.1f}s" if out_dur and info["duration"] else "-"
         speed = f"{info['duration'] / took:.1f}x" if info["duration"] else "-"
-        rows.append((label, fmt_time(info["duration"]), fmt_time(took), speed,
+        rows.append((label, fmt_time(info["duration"]), fmt_time(out_dur), diff, fmt_time(took), speed,
                      fmt_mb(info["source_size"]), fmt_mb(out_size), change))
     if rows:
         print("\n Per file")
-        table(("File", "Length", "Took", "Speed", "Source", "Output", "Size"), rows, "lrrrrrr")
+        table(("File", "Length before", "Length after", "Diff", "Took", "Speed",
+               "Size before", "Size after", "Size"), rows, "lrrrrrrrr")
 
     video = sum(i["duration"] or 0 for l, i in files.items() if steps.get(l))
     cpu = avg(s[1] for s in samples)
