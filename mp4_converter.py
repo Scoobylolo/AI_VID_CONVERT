@@ -25,8 +25,22 @@ DEFAULT_OUTPUT = "converted_videos"
 MODEL_SIZE = "large-v3"
 # 8 (not 16) keeps peak GPU memory down; the CPU encode is the bottleneck anyway.
 WHISPER_BATCH_SIZE = 8
-CPU_PRESET = "8"
-DEFAULT_CRF = "34"
+# Video encoder: SVT-AV1 4.x from the static ffmpeg build in tools/ (the system
+# ffmpeg ships SVT-AV1 2.3). Preset 6 + per-movie CRF search: 4.3 at preset 6
+# gave ~12-14% smaller files than 2.3 at preset 8 at the same VMAF.
+TOOLS_FFMPEG = Path(__file__).resolve().parent / "tools" / "ffmpeg" / "bin" / "ffmpeg"
+ENC_FFMPEG = str(TOOLS_FFMPEG) if TOOLS_FFMPEG.exists() else "ffmpeg"
+CPU_PRESET = "6"
+# Each movie gets the highest CRF (smallest file) whose sampled VMAF is >= target.
+TARGET_VMAF = 95.0
+VMAF_MARGIN = 0.2              # aim a little above, so the whole film lands >= target
+# VMAF can't reach 95 on dark scenes even near-losslessly (it tops out ~93-95
+# there), so a film only has to get within this much of its own best score.
+CEILING_GAP = 1.0
+CRF_MIN, CRF_MAX = 16, 44
+SAMPLE_POINTS = (0.15, 0.35, 0.55, 0.75)   # skips opening logos and end credits
+SAMPLE_SECONDS = 20
+FALLBACK_CRF = "30"            # used only if VMAF scoring is unavailable
 # One SVT-AV1 encode can't keep 24 threads busy at 720p. Measured on 720p
 # anime with 24 threads: 1 job 15.7x real time, 2 = 19.1x, 3 = 20.2x, 4 = 19.2x.
 DEFAULT_JOBS = 3
@@ -185,7 +199,10 @@ def parse_arguments():
     parser.add_argument("-o", "--output", type=str, default=DEFAULT_OUTPUT, help="Output folder path.")
     parser.add_argument("-l", "--language", type=str, default=None,
                         help="Force the spoken language (Whisper code, e.g. en, es, ja).")
-    parser.add_argument("--crf", type=str, default=DEFAULT_CRF, help="Quality (lower is better).")
+    parser.add_argument("--crf", type=str, default=None,
+                        help="Fixed CRF (lower = better). Default: search per movie for VMAF >= --target-vmaf.")
+    parser.add_argument("--target-vmaf", type=float, default=TARGET_VMAF,
+                        help=f"Quality target for the CRF search (default {TARGET_VMAF}).")
     parser.add_argument("-r", "--replace", action="store_true", help="Overwrite original file on success.")
     parser.add_argument("--subs-only", action="store_true",
                         help="Only add missing AI subtitles; copy video and audio without re-encoding. "
@@ -520,6 +537,86 @@ def is_gpu_failure(e):
     return any(k in msg for k in ("cuda", "cudnn", "cublas", "out of memory", "invalid device"))
 
 
+def choose_crf(file_path, video_index, duration, tmp):
+    """Return (crf, sampled VMAF): the highest CRF whose sample VMAF >= target.
+
+    Short lossless samples are cut from the movie, so encodes and references line
+    up frame for frame; each candidate CRF is scored on all samples (mean VMAF).
+    """
+    target = TARGET_VMAF + VMAF_MARGIN
+    if duration <= SAMPLE_SECONDS * len(SAMPLE_POINTS) * 1.5:
+        points = [(0.0, max(duration, 1.0))]
+    else:
+        points = [(duration * p, SAMPLE_SECONDS) for p in SAMPLE_POINTS]
+    refs = []
+    for i, (start, length) in enumerate(points):
+        ref = tmp / f"vmaf_sample{i}.mkv"
+        subprocess.run(FFMPEG + ["-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", str(file_path),
+                                 "-map", f"0:v:{video_index}", "-an", "-sn", "-c:v", "ffv1", "-level", "3", str(ref)],
+                       check=True, stdin=subprocess.DEVNULL)
+        refs.append(ref)
+
+    def score(c):
+        vals = []
+        for ref in refs:
+            check_abort()
+            out = ref.with_name(f"{ref.stem}.crf{c}.mkv")
+            subprocess.run([ENC_FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i", str(ref),
+                            "-c:v", "libsvtav1", "-preset", CPU_PRESET, "-crf", str(c), str(out)],
+                           check=True, stdin=subprocess.DEVNULL, capture_output=True)
+            r = subprocess.run([ENC_FFMPEG, "-nostdin", "-hide_banner", "-i", str(out), "-i", str(ref),
+                                "-lavfi", "[0:v][1:v]libvmaf=n_threads=8", "-f", "null", "-"],
+                               capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            out.unlink(missing_ok=True)
+            m = re.search(r"VMAF score: ([\d.]+)", r.stderr)
+            if not m:
+                raise RuntimeError("VMAF scoring unavailable")
+            vals.append(float(m.group(1)))
+        return sum(vals) / len(vals)
+
+    tried = {}
+    try:
+        # The best this film can score (near-lossless). Dark films top out below 95.
+        tried[CRF_MIN] = ceiling = score(CRF_MIN)
+        target = min(TARGET_VMAF + VMAF_MARGIN, ceiling - CEILING_GAP)
+        c = 34
+        for _ in range(8):
+            tried[c] = score(c)
+            good = [k for k, v in tried.items() if v >= target]
+            bad = [k for k, v in tried.items() if v < target]
+            lo = max(good) if good else CRF_MIN - 1        # highest CRF known to pass
+            hi = min(bad) if bad else CRF_MAX + 1          # lowest CRF known to fail
+            if hi - lo <= 1:
+                break
+            c = (lo + hi) // 2
+    except RuntimeError as e:
+        log(f"   [Warning] CRF search failed ({e}); using CRF {FALLBACK_CRF}.")
+        return FALLBACK_CRF, None
+    finally:
+        for ref in refs:
+            ref.unlink(missing_ok=True)
+    good = [k for k, v in tried.items() if v >= target]
+    best = max(good) if good else min(tried)
+    steps = ", ".join(f"{k}:{tried[k]:.1f}" for k in sorted(tried))
+    log(f"   [Quality] CRF {best} -> sampled VMAF {tried[best]:.2f} (target {target:.2f}, film's best "
+        f"{tried[CRF_MIN]:.2f}; tried {steps})")
+    return str(best), tried[best]
+
+
+FRAME_LOSS_MAX = 0.001   # more than 0.1% fewer frames than the source = not verified
+
+
+def count_video_frames(path, index):
+    """Number of packets in the given video stream (demux only, no decoding)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", f"v:{index}", "-count_packets",
+                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    try:
+        return int(r.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+
+
 def source_fingerprint(path):
     """(size, mtime) of a file, or None if it's gone: tells us if it changed under us."""
     try:
@@ -633,13 +730,24 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
             if not subs_only:
                 log("   [Step 2] Launching Parallel Tasks:")
 
+                # Pick the CRF: the smallest file whose sampled VMAF meets the target.
+                if crf is None:
+                    dur = float(info.get("format", {}).get("duration") or 0)
+                    crf_used, vmaf_pred = choose_crf(file_path, video_index, dur, tmp)
+                else:
+                    crf_used, vmaf_pred = str(crf), None
+
                 # Task A: video (first real video stream only; cover art is skipped)
-                video_cmd = FFMPEG + (["-stats"] if SHOW_FFMPEG_STATS else []) + [
+                video_cmd = [ENC_FFMPEG] + FFMPEG[1:] + (["-stats"] if SHOW_FFMPEG_STATS else []) + [
                     "-err_detect", "ignore_err",
                     "-fflags", "+genpts+discardcorrupt", "-ignore_unknown",
                     "-i", str(file_path),
                     "-map", f"0:v:{video_index}",
-                    "-c:v", "libsvtav1", "-preset", CPU_PRESET, "-crf", crf,
+                    # Keep every frame with its source timing. Without this, MKVs with
+                    # millisecond timestamps get a wrong frame-rate guess (e.g. 500/21)
+                    # and ~0.7% of frames are silently dropped as "duplicates".
+                    "-fps_mode", "passthrough", "-enc_time_base:v", "demux",
+                    "-c:v", "libsvtav1", "-preset", CPU_PRESET, "-crf", crf_used,
                     "-an",
                     str(video_temp),
                 ]
@@ -749,7 +857,9 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
             if not subs_only:
                 # Only mark files whose video was actually converted, so a
                 # later normal run still converts a --subs-only file.
-                mux_cmd += ["-metadata", "comment=AI_PROCESSED"]
+                mux_cmd += ["-metadata", "comment=AI_PROCESSED", "-metadata", f"AI_CRF={crf_used}"]
+                if vmaf_pred is not None:
+                    mux_cmd += ["-metadata", f"AI_VMAF_SAMPLED={vmaf_pred:.2f}"]
             mux_cmd += [str(muxed_temp)]
 
             subprocess.run(mux_cmd, check=True)
@@ -768,6 +878,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 verified = durations_match(src_dur, out_dur)
                 if not verified:
                     log(f"   [Warning] Duration mismatch: source {src_dur:.1f}s, output {out_dur:.1f}s.")
+            # Same length isn't enough: dropped frames keep the duration. Compare frame counts.
+            if verified and not subs_only:
+                src_n = count_video_frames(file_path, video_index)
+                out_n = count_video_frames(muxed_temp, 0)
+                if src_n and out_n is not None and out_n < src_n * (1 - FRAME_LOSS_MAX):
+                    verified = False
+                    log(f"   [Warning] Frames lost: source {src_n}, output {out_n} ({100*(1-out_n/src_n):.2f}%).")
 
             # 5. PLACE THE RESULT, but only if the source is still where it was
             # and unchanged; otherwise the library changed under us mid-conversion.
@@ -843,6 +960,7 @@ def load_whisper():
 
 if __name__ == "__main__":
     args = parse_arguments()
+    TARGET_VMAF = args.target_vmaf
 
     input_paths = [Path(p) for p in args.input]
     missing = [str(p) for p in input_paths if not p.exists()]
