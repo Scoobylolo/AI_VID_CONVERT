@@ -23,7 +23,8 @@ hf_logging.disable_progress_bar()
 # --- DEFAULTS ---
 DEFAULT_OUTPUT = "converted_videos"
 MODEL_SIZE = "large-v3"
-WHISPER_BATCH_SIZE = 16
+# 8 (not 16) keeps peak GPU memory down; the CPU encode is the bottleneck anyway.
+WHISPER_BATCH_SIZE = 8
 CPU_PRESET = "8"
 DEFAULT_CRF = "34"
 # One SVT-AV1 encode can't keep 24 threads busy at 720p. Measured on 720p
@@ -511,6 +512,14 @@ def opus_bitrates(streams):
     return opts
 
 
+_gpu_failed = threading.Event()
+
+
+def is_gpu_failure(e):
+    msg = str(e).lower()
+    return any(k in msg for k in ("cuda", "cudnn", "cublas", "out of memory", "invalid device"))
+
+
 def source_fingerprint(path):
     """(size, mtime) of a file, or None if it's gone: tells us if it changed under us."""
     try:
@@ -535,6 +544,8 @@ def move_into_place(src, dest):
 def process_video_parallel(file_path, input_root, model, pipeline, output_folder, forced_lang, crf,
                            replace_original, subs_only=False):
     filename = file_path.name
+    if _abort.is_set():      # stopping (Ctrl-C or GPU failure): don't start queued files
+        return
     if not SHOW_FFMPEG_STATS:
         _ctx.label = short_label(file_path)
 
@@ -659,7 +670,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                         log(f"   [Config] Audio track is tagged as: {lang.upper()}")
                     else:
                         lang = detect_language(model, audio_temp_for_ai)
-                    subtitles = make_subtitles(pipeline, audio_temp_for_ai, lang, file_path, existing_subs, tmp, legacy)
+                    try:
+                        subtitles = make_subtitles(pipeline, audio_temp_for_ai, lang, file_path, existing_subs, tmp, legacy)
+                    finally:
+                        # Torch keeps freed GPU memory reserved; hand it back so Whisper
+                        # (CTranslate2) can't run out of memory on a later movie.
+                        if DEVICE == "cuda":
+                            torch.cuda.empty_cache()
 
                 if subs_only and not subtitles:
                     log(f"   [Skip] {filename}: no subtitles to add.")
@@ -789,6 +806,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
             log(f"   [Error] ffmpeg step failed: {e}")
         except Exception as e:
             log(f"Error occurred: {e}")
+            if is_gpu_failure(e):
+                # Once CUDA fails, every later file fails too: stop this process so the
+                # runner can start a fresh one (clean GPU state) for the next pass.
+                log("   [FATAL] GPU error: stopping this pass so a fresh process can retry.")
+                _gpu_failed.set()
+                _abort.set()
+                kill_all_processes()
         finally:
             for p in (video_process, audio_process):
                 stop_process(p)
@@ -894,3 +918,5 @@ if __name__ == "__main__":
         pool.shutdown(wait=False, cancel_futures=True)
         kill_all_processes()
     pool.shutdown(wait=True)
+    if _gpu_failed.is_set():
+        sys.exit(3)   # the runner sees this and starts another pass with a fresh process
