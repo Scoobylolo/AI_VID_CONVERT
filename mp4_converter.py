@@ -41,6 +41,10 @@ CRF_MIN, CRF_MAX = 16, 44
 SAMPLE_POINTS = (0.15, 0.35, 0.55, 0.75)   # skips opening logos and end credits
 SAMPLE_SECONDS = 20
 FALLBACK_CRF = "30"            # used only if VMAF scoring is unavailable
+# Working files (encoded video, lossless VMAF samples) can be several GB per
+# movie; /tmp is a RAM disk here, so keep them on the system SSD instead.
+WORK_DIR = "/var/tmp/ai_vid_work"
+os.makedirs(WORK_DIR, exist_ok=True)
 # One SVT-AV1 encode can't keep 24 threads busy at 720p. Measured on 720p
 # anime with 24 threads: 1 job 15.7x real time, 2 = 19.1x, 3 = 20.2x, 4 = 19.2x.
 DEFAULT_JOBS = 3
@@ -701,7 +705,7 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
 
     log(f"\n=== Processing: {filename} ===")
 
-    with tempfile.TemporaryDirectory(prefix="ai_vid_") as tmpdir_str:
+    with tempfile.TemporaryDirectory(prefix="ai_vid_", dir=WORK_DIR) as tmpdir_str:
         tmp = Path(tmpdir_str)
         audio_temp_for_ai = tmp / "audio_mono.wav"
         video_temp = tmp / "video.mkv"
