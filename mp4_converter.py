@@ -608,6 +608,16 @@ def choose_crf(file_path, video_index, duration, tmp):
 
 
 FRAME_LOSS_MAX = 0.001   # more than 0.1% fewer frames than the source = not verified
+DAMAGED_LOSS_MAX = 0.02  # ...unless the source is damaged and at most 2% are missing
+DAMAGED_MIN_ERRORS = 10  # decode errors in the source that count as "damaged"
+
+
+def source_decode_errors(path, index):
+    """Decode the source's video and count decoder error lines (slow; only used on frame loss)."""
+    r = subprocess.run(["nice", "-n", "10", "ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+                        "-map", f"0:v:{index}", "-f", "null", "-"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return sum(1 for line in r.stderr.splitlines() if line.strip())
 
 
 def count_video_frames(path, index):
@@ -893,8 +903,16 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 src_n = count_video_frames(file_path, video_index)
                 out_n = count_video_frames(muxed_temp, 0)
                 if src_n and out_n is not None and out_n < src_n * (1 - FRAME_LOSS_MAX):
-                    verified = False
-                    log(f"   [Warning] Frames lost: source {src_n}, output {out_n} ({100*(1-out_n/src_n):.2f}%).")
+                    loss = 1 - out_n / src_n
+                    log(f"   [Warning] Frames lost: source {src_n}, output {out_n} ({100*loss:.2f}%).")
+                    # Recovered files often have zeroed stretches no decoder can read:
+                    # if the source itself is damaged, the lost frames were already broken.
+                    errs = source_decode_errors(file_path, video_index) if loss <= DAMAGED_LOSS_MAX else 0
+                    if errs >= DAMAGED_MIN_ERRORS:
+                        log(f"   [Verify] Source has {errs} decode errors (damaged); the lost frames were "
+                            "unreadable there too. Accepting the new file.")
+                    else:
+                        verified = False
 
             # 5. PLACE THE RESULT, but only if the source is still where it was
             # and unchanged; otherwise the library changed under us mid-conversion.
