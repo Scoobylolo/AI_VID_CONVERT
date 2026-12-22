@@ -7,6 +7,7 @@ import shutil
 import json
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
@@ -610,6 +611,7 @@ def choose_crf(file_path, video_index, duration, tmp):
 FRAME_LOSS_MAX = 0.001   # more than 0.1% fewer frames than the source = not verified
 DAMAGED_LOSS_MAX = 0.02  # ...unless the source is damaged and at most 2% are missing
 DAMAGED_MIN_ERRORS = 10  # decode errors in the source that count as "damaged"
+RECENT_FILE_SECS = 600   # skip files changed this recently: they may still be copying in
 
 
 def source_decode_errors(path, index):
@@ -629,6 +631,27 @@ def count_video_frames(path, index):
         return int(r.stdout.strip().splitlines()[0])
     except (ValueError, IndexError):
         return None
+
+
+def video_duration(info, index):
+    """Length of the chosen video stream (the container's length can be wrong)."""
+    vids = [s for s in info.get("streams", []) if s.get("codec_type") == "video"
+            and not s.get("disposition", {}).get("attached_pic")]
+    fmt = float(info.get("format", {}).get("duration") or 0)
+    try:
+        d = float(vids[index].get("duration"))
+        return min(d, fmt) if fmt else d
+    except (IndexError, TypeError, ValueError):
+        return fmt
+
+
+def last_video_pts(path, index):
+    """Timestamp of the last video packet (demux only): where the video really ends."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", f"v:{index}", "-show_entries",
+                        "packet=pts_time", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    vals = [float(x) for x in r.stdout.split() if x not in ("", "N/A")]
+    return max(vals) if vals else None
 
 
 def source_fingerprint(path):
@@ -666,6 +689,13 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
         log(f"   [Skip] {filename}: no longer exists (moved or deleted since the run started).")
         return
     source_stamp = source_fingerprint(file_path)
+    # A file written in the last few minutes may still be arriving (Sonarr and
+    # Radarr import by copying): leave it for the next pass.
+    age = time.time() - source_stamp[1] / 1e9 if source_stamp else 0
+    if age < RECENT_FILE_SECS:
+        log(f"   [Skip] {filename}: changed {age / 60:.0f} min ago, may still be copying; "
+            "it will be picked up on the next pass.")
+        return
 
     info = probe(file_path)
     if not info:
@@ -752,7 +782,7 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
 
                 # Pick the CRF: the smallest file whose sampled VMAF meets the target.
                 if crf is None:
-                    dur = float(info.get("format", {}).get("duration") or 0)
+                    dur = video_duration(info, video_index)
                     crf_used, vmaf_pred = choose_crf(file_path, video_index, dur, tmp)
                 else:
                     crf_used, vmaf_pred = str(crf), None
@@ -898,6 +928,14 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 verified = durations_match(src_dur, out_dur)
                 if not verified:
                     log(f"   [Warning] Duration mismatch: source {src_dur:.1f}s, output {out_dur:.1f}s.")
+                    # The container can claim more than the video holds (cover-art streams,
+                    # broken audio timestamps, or a truncated recovered file). Compare with
+                    # where the source's video actually ends.
+                    src_video_end = last_video_pts(file_path, video_index)
+                    if src_video_end and durations_match(src_video_end, out_dur):
+                        verified = True
+                        log(f"   [Verify] The source's video itself ends at {src_video_end:.1f}s, matching the "
+                            "output; the source container is longer than its video (possibly truncated).")
             # Same length isn't enough: dropped frames keep the duration. Compare frame counts.
             if verified and not subs_only:
                 src_n = count_video_frames(file_path, video_index)
