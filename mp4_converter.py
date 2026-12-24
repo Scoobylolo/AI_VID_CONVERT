@@ -958,6 +958,14 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                 log(f"   [Skip] {filename}: moved, changed or deleted during conversion; result discarded.")
                 success = True     # nothing to retry here; temp files are cleaned up below
                 return
+            if replace_original and verified and not subs_only:
+                # A re-encode that came out bigger isn't worth keeping in place of
+                # the original (very grainy films can do this at high quality).
+                new_size, old_size = muxed_temp.stat().st_size, source_stamp[0]
+                if new_size >= old_size:
+                    log(f"   [Size] New file is {new_size / 1e9:.1f} GB, not smaller than the original "
+                        f"({old_size / 1e9:.1f} GB): keeping the original.")
+                    verified = False
             if replace_original and verified:
                 # Stage the new file next to the original first, so the
                 # original is only deleted once its replacement is on that disk.
