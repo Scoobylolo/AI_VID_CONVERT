@@ -54,7 +54,7 @@ TRANS_MODELS = {
     ("en", "es"): "Helsinki-NLP/opus-mt-en-es",
     ("es", "en"): "Helsinki-NLP/opus-mt-es-en",
 }
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov"}
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".avi", ".mov"}
 SAMPLE_RATE = 16000
 
 # Before deleting an original (-r), the new file's duration must be within
@@ -269,6 +269,19 @@ def is_already_processed(info):
         return True
     for stream in info.get("streams", []):
         if stream.get("codec_type") == "video" and stream.get("codec_name") == "av1":
+            return True
+    return False
+
+
+# Stream tags that mark Apple FairPlay / other DRM-encrypted tracks (iTunes .m4v purchases).
+DRM_CODEC_TAGS = {"drmi", "drms", "drac", "encv", "enca", "p608"}
+
+
+def is_drm_protected(info):
+    """True if any audio/video track is copy-protected: it can't be decoded, so don't try."""
+    for s in info.get("streams", []):
+        if s.get("codec_type") in ("video", "audio") and (
+                s.get("codec_tag_string", "").lower() in DRM_CODEC_TAGS or s.get("codec_name") in (None, "none")):
             return True
     return False
 
@@ -700,6 +713,9 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
     info = probe(file_path)
     if not info:
         log(f"   [Skip] {filename}: ffprobe could not read it.")
+        return
+    if is_drm_protected(info):
+        log(f"   [Skip] {filename}: copy-protected (DRM), e.g. an iTunes purchase; it can't be converted.")
         return
     if not subs_only and is_already_processed(info):
         log(f"   [Skip] {filename} is already AV1 or tagged as processed (use --subs-only to add subtitles).")
