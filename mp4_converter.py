@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 from pathlib import Path
+from types import SimpleNamespace
 from faster_whisper import WhisperModel, BatchedInferencePipeline, decode_audio
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from transformers.utils import logging as hf_logging
@@ -273,19 +274,6 @@ def is_already_processed(info):
     return False
 
 
-# Stream tags that mark Apple FairPlay / other DRM-encrypted tracks (iTunes .m4v purchases).
-DRM_CODEC_TAGS = {"drmi", "drms", "drac", "encv", "enca", "p608"}
-
-
-def is_drm_protected(info):
-    """True if any audio/video track is copy-protected: it can't be decoded, so don't try."""
-    for s in info.get("streams", []):
-        if s.get("codec_type") in ("video", "audio") and (
-                s.get("codec_tag_string", "").lower() in DRM_CODEC_TAGS or s.get("codec_name") in (None, "none")):
-            return True
-    return False
-
-
 def first_real_video_stream(info):
     """Index (among video streams) of the first video that is not cover art."""
     v_idx = 0
@@ -368,12 +356,105 @@ def transcribe(pipeline, audio_path, language, task):
         batch_size=WHISPER_BATCH_SIZE, vad_filter=True,
         # Real per-line timestamps instead of one per ~30 s VAD chunk.
         without_timestamps=False,
+        # Per-word timings: a line's own start/end are often stretched over the
+        # silence or music before it (a first line shown from 0:07 to 3:26).
+        word_timestamps=True,
     )
     lines = []
     for s in segments:
         check_abort()
-        lines.append((s.start, s.end, s.text.strip()))
-    return [line for line in lines if line[2]]
+        lines.extend(split_on_words(s))
+    return tidy_timings([line for line in lines if line[2]])
+
+
+SUB_PAUSE_SPLIT = 1.5      # a gap this long between words starts a new subtitle line
+SUB_MIN_SHOW = 0.8         # shortest time a line stays on screen (seconds)
+SUB_LINGER = 0.3           # keep a line up this long after its last word
+SUB_FIRST_WORD_MAX = 1.5   # a first word "lasting" longer than this was stretched over silence
+SUB_MAX_CHARS = 84         # about two lines of text on screen
+SUB_MAX_SECS = 6.0         # longest a single line should stay up while speech continues
+
+
+def split_on_words(seg):
+    """(start, end, text) lines for one Whisper segment, timed from its words."""
+    words = [w for w in (seg.words or []) if w.word.strip()]
+    if not words:
+        return [(seg.start, seg.end, seg.text.strip())]
+    # 1. Split at long pauses between words.
+    groups, cur = [], [words[0]]
+    for w in words[1:]:
+        if w.start - cur[-1].end > SUB_PAUSE_SPLIT:
+            groups.append(cur)
+            cur = [w]
+        else:
+            cur.append(w)
+    groups.append(cur)
+    # 2. A 1-2 word piece split off the front of a chunk, not ending a sentence,
+    #    is almost always a word whose timing Whisper misplaced ("Can ... you
+    #    tell me"): its text joins the words after it,
+    #    but the line is timed from those words, not from the stray one.
+    timed, carry = [], []
+    for n, g in enumerate(groups):
+        unfinished = g[-1].word.strip()[-1:] not in ".!?\u2026"
+        if n == 0 and len(g) <= 2 and unfinished and n + 1 < len(groups):
+            carry += g
+            continue
+        start = g[0].start
+        # Whisper often stretches the first word of a chunk back over the
+        # silence before it: trust its end, not its start.
+        if g[0].end - start > SUB_FIRST_WORD_MAX:
+            start = g[0].end - 0.5
+            g = [SimpleNamespace(word=g[0].word, start=start, end=g[0].end)] + g[1:]
+        # Re-time the stray words onto the speech they belong to.
+        moved = [SimpleNamespace(word=w.word, start=start, end=start) for w in carry]
+        timed.append((start, moved + g))
+        carry = []
+    # 3. Break long lines into readable pieces, each timed from its own words.
+    out = []
+    for start, g in timed:
+        for k, piece in enumerate(split_long(g)):
+            s = start if k == 0 else piece[0].start
+            out.append((s, piece[-1].end, "".join(w.word for w in piece).strip()))
+    return out
+
+
+def split_long(words):
+    """Split a run of words into pieces of at most ~2 lines / 6 s, preferring punctuation."""
+    pieces, cur = [], []
+    for w in words:
+        cur.append(w)
+        text = "".join(x.word for x in cur).strip()
+        if len(cur) > 1 and (len(text) >= SUB_MAX_CHARS or cur[-1].end - cur[0].start >= SUB_MAX_SECS):
+            cut = len(cur)
+            for i in range(len(cur) - 1, len(cur) // 2, -1):
+                if cur[i - 1].word.strip()[-1:] in ".,!?;:…":
+                    cut = i
+                    break
+            pieces.append(cur[:cut])
+            cur = cur[cut:]
+    if cur:
+        if pieces and len(cur) <= 2:
+            pieces[-1].extend(cur)       # a 1-2 word leftover reads better with the line before
+        else:
+            pieces.append(cur)
+    return pieces
+
+
+def tidy_timings(lines):
+    """Give every line a sensible on-screen time without overlapping the next one."""
+    lines = sorted(lines, key=lambda l: l[0])
+    out = []
+    for n, (start, end, text) in enumerate(lines):
+        # Reading-speed cap: about 15 characters a second plus 2 s, so a line
+        # can never sit on screen through minutes of silence.
+        longest = 2.0 + len(text) / 15
+        if end - start > longest:
+            start = end - longest
+        end = max(end + SUB_LINGER, start + SUB_MIN_SHOW)
+        if n + 1 < len(lines):
+            end = min(end, max(lines[n + 1][0] - 0.05, start + 0.3))
+        out.append((max(0.0, start), end, text))
+    return out
 
 
 def translate_lines(lines, src, tgt):
@@ -713,9 +794,6 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
     info = probe(file_path)
     if not info:
         log(f"   [Skip] {filename}: ffprobe could not read it.")
-        return
-    if is_drm_protected(info):
-        log(f"   [Skip] {filename}: copy-protected (DRM), e.g. an iTunes purchase; it can't be converted.")
         return
     if not subs_only and is_already_processed(info):
         log(f"   [Skip] {filename} is already AV1 or tagged as processed (use --subs-only to add subtitles).")
