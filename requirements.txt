@@ -60,5 +60,5 @@ typer-slim==0.21.1
 typing_extensions==4.15.0
 urllib3==2.6.3
 yt-dlp==2026.3.13
-pillow>=11.3
-pillow-heif
+pillow==12.3.0
+pillow-heif==1.8.1
