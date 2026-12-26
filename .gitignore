@@ -3,3 +3,4 @@ __pycache__/
 converted_videos/
 logs/
 tools/
+models/

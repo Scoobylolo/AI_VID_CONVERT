@@ -25,6 +25,10 @@ hf_logging.disable_progress_bar()
 # --- DEFAULTS ---
 DEFAULT_OUTPUT = "converted_videos"
 MODEL_SIZE = "large-v3"
+# AI models live in ./models (not the Hugging Face cache, which gets cleared).
+# A missing model is downloaded straight into it on first use.
+MODELS_DIR = Path(__file__).resolve().parent / "models"
+WHISPER_REPO = ("Systran/faster-whisper-large-v3", "faster-whisper-large-v3")
 # 8 (not 16) keeps peak GPU memory down; the CPU encode is the bottleneck anyway.
 WHISPER_BATCH_SIZE = 8
 # Video encoder: SVT-AV1 4.x from the static ffmpeg build in tools/ (the system
@@ -182,14 +186,25 @@ def kill_all_processes():
             p.kill()
 
 
+def local_model(repo, folder=None):
+    """Path of a model in MODELS_DIR, downloading it there first if it's missing."""
+    path = MODELS_DIR / (folder or repo.split("/")[-1])
+    if not (path.is_dir() and any(path.iterdir())):
+        from huggingface_hub import snapshot_download
+        log(f"   [System] Downloading {repo} into {path} ...")
+        snapshot_download(repo, local_dir=str(path))
+    return str(path)
+
+
 def get_translation_model(src, tgt):
     key = (src, tgt)
     if key not in _trans_cache:
         name = TRANS_MODELS[key]
         log(f"Loading Translation Model ({name})...")
         try:
-            tok = AutoTokenizer.from_pretrained(name)
-            mdl = AutoModelForSeq2SeqLM.from_pretrained(name).to(DEVICE)
+            path = local_model(name)
+            tok = AutoTokenizer.from_pretrained(path)
+            mdl = AutoModelForSeq2SeqLM.from_pretrained(path).to(DEVICE)
             _trans_cache[key] = (tok, mdl)
             log("   [System] Translation model loaded.")
         except Exception as e:
@@ -1122,7 +1137,7 @@ def find_videos(input_path, output_folder):
 def load_whisper():
     print(f"Loading Whisper '{MODEL_SIZE}' model (faster-whisper, {DEVICE})...")
     compute_type = "float16" if DEVICE == "cuda" else "int8"
-    model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=compute_type)
+    model = WhisperModel(local_model(*WHISPER_REPO), device=DEVICE, compute_type=compute_type)
     return model, BatchedInferencePipeline(model=model)
 
 
