@@ -144,7 +144,7 @@ def process(path, args):
         #    (detection can be fooled by chanting, babble or whispering); otherwise three
         #    one-minute samples transcribed in auto mode, majority vote.
         tag = C.tagged_language(info)
-        lang = tag if tag in COHERE_LANGS else ca.file_language(wav, speech_len, td, FFMPEG)
+        lang = args.language or (tag if tag in COHERE_LANGS else ca.file_language(wav, speech_len, td, FFMPEG))
         old_ai = [s for s in streams if is_ai(s)]
         if lang is None:
             # too little speech in the samples: fall back to what the old AI track said
@@ -272,6 +272,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="transcribe and report, but change no files")
     ap.add_argument("--keep-server", action="store_true", help="leave the vLLM server running afterwards")
     ap.add_argument("--force", action="store_true", help="redo videos even if they were already regenerated")
+    ap.add_argument("-l", "--language", choices=sorted(COHERE_LANGS),
+                    help="the spoken language, when detection can't tell (e.g. a quiet film with mixed languages)")
     args = ap.parse_args()
     files = []
     for item in args.input:
