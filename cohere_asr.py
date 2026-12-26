@@ -6,10 +6,14 @@ mp4_converter.py and regen_subs.py.
   - file_language(): the spoken language, from three 1-minute samples
   - build_lines(): subtitle lines from word timings
   - translate_sentences(): translate a sentence at a time and share it back over its lines
+  - speaker_segments() / speaker_lines() / dash_pairs() / apply_dashes(): who is speaking
+    (Nemotron 3 Diarization), so a line never mixes two speakers and quick exchanges get
+    the usual "- line / - line" layout
 """
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -19,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 URL = "http://127.0.0.1:8011/v1/audio/transcriptions"
 CONTAINER = "cohere-asr"
 IMAGE = "vllm/vllm-openai:cohere-asr-v2"
-ENGINE_TAG = "cohere-transcribe-2.0"      # stored on the subtitle tracks it makes
+ENGINE_TAG = "cohere-transcribe-2.0+speakers"   # stored on the subtitle tracks it makes
 COHERE_LANGS = {"en", "es", "fr", "it", "pt", "de", "nl", "pl", "el", "ja", "zh", "ko", "vi", "ar"}
 CJK = {"ja", "zh"}
 
@@ -201,9 +205,10 @@ def translate_sentences(lines, src, tgt, translate_lines):
     translate_lines: the line translator to use, (lines, src, tgt) -> lines.
     """
     groups, cur = [], []
-    for line in lines:
+    for n, line in enumerate(lines):
         cur.append(line)
-        if re.search(r"[.!?…。！？]$", line[2].strip()) or len(cur) >= 4:
+        next_speaker_differs = len(line) > 3 and n + 1 < len(lines) and lines[n + 1][3] != line[3]
+        if re.search(r"[.!?…。！？]$", line[2].strip()) or len(cur) >= 4 or next_speaker_differs:
             groups.append(cur)
             cur = []
     if cur:
@@ -214,13 +219,185 @@ def translate_sentences(lines, src, tgt, translate_lines):
     out = []
     for g, (_, _, text) in zip(groups, done):
         if len(g) == 1:
-            out.append((g[0][0], g[0][1], text))
+            out.append((g[0][0], g[0][1], text) + tuple(g[0][3:]))
             continue
         words = text.split()
         weights = [max(1, len(l[2])) for l in g]
         total, pos = sum(weights), 0
         for n, (line, w) in enumerate(zip(g, weights)):
             take = len(words) - pos if n == len(g) - 1 else max(1, round(len(words) * w / total))
-            out.append((line[0], line[1], " ".join(words[pos:pos + take]) or "..."))
+            out.append((line[0], line[1], " ".join(words[pos:pos + take]) or "...") + tuple(line[3:]))
             pos += take
     return out
+
+
+# ---------- speakers (Nemotron 3 Diarization) ----------
+
+DIAR_REPO = "nvidia/Nemotron-3-Diarization"
+DIAR_DIR = HERE / "models" / "Nemotron-3-Diarization"
+DIAR_WINDOW_S = 600          # diarize in 10-minute windows: up to 8 voices per window
+_diar = {}
+_diar_lock = threading.Lock()
+
+
+def speaker_segments(wav):
+    """[{"Start", "End", "Speaker"}] for a 16 kHz mono wav. Speaker labels are only
+    compared with their neighbours (a change of speaker starts a new line), so each
+    window has its own labels."""
+    import soundfile as sf
+    import torch
+    from transformers import AutoModelForAudioFrameClassification, AutoProcessor
+    with _diar_lock:
+        if not _diar:
+            if not (DIAR_DIR.is_dir() and any(DIAR_DIR.glob("*.safetensors"))):
+                from huggingface_hub import snapshot_download
+                snapshot_download(DIAR_REPO, local_dir=str(DIAR_DIR),
+                                  allow_patterns=["*.json", "model.safetensors", "README.md"])
+            _diar["proc"] = AutoProcessor.from_pretrained(DIAR_DIR)
+            _diar["model"] = AutoModelForAudioFrameClassification.from_pretrained(
+                DIAR_DIR, device_map="cuda", dtype=torch.bfloat16)
+        proc, model = _diar["proc"], _diar["model"]
+        audio = sf.read(str(wav), dtype="float32")[0]
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        sr, step, segs = 16000, DIAR_WINDOW_S * 16000, []
+        for w, start in enumerate(range(0, len(audio), step)):
+            chunk = audio[start:start + step]
+            if len(chunk) < sr:
+                continue
+            inputs = proc(chunk, sampling_rate=sr).to(model.device, dtype=model.dtype)
+            with torch.inference_mode():
+                logits = model(**inputs).logits
+            for x in proc.extract_speaker_dict(logits, inputs.attention_mask)[0]:
+                segs.append({"Start": x["Start"] + start / sr, "End": x["End"] + start / sr,
+                             "Speaker": f"{w}:{x['Speaker']}"})
+        torch.cuda.empty_cache()
+    return segs
+
+
+def _label_words(words, segs, min_seg=0.3):
+    """Each word gets the speaker it overlaps most; blips under 0.3 s are ignored; words
+    nobody was heard on go to the nearest labelled word (the next one after a pause)."""
+    segs = [x for x in segs if x["End"] - x["Start"] >= min_seg]
+    for w in words:
+        best, overlap = None, 0.0
+        for x in segs:
+            o = min(w["end"], x["End"]) - max(w["start"], x["Start"])
+            if o > overlap:
+                best, overlap = x["Speaker"], o
+        w["spk"] = best
+    labelled = [i for i, w in enumerate(words) if w["spk"] is not None]
+    if not labelled:
+        for w in words:
+            w["spk"] = 0
+        return words
+    targets = {}
+    for i, w in enumerate(words):
+        if w["spk"] is not None:
+            continue
+        prev = max((j for j in labelled if j < i), default=None)
+        nxt = min((j for j in labelled if j > i), default=None)
+        d_prev = w["start"] - words[prev]["end"] if prev is not None else 1e9
+        d_next = words[nxt]["start"] - w["end"] if nxt is not None else 1e9
+        gap_back = w["start"] - words[i - 1]["end"] if i else 1e9
+        targets[i] = nxt if nxt is not None and (d_next <= d_prev or gap_back >= 0.3) else prev
+    for i, j in targets.items():
+        words[i]["spk"] = words[j]["spk"]
+    return words
+
+
+def _runs(words):
+    runs, cur = [], []
+    for w in words:
+        if cur and w["spk"] != cur[-1]["spk"]:
+            runs.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def _boundary_score(words, j):
+    gap = words[j]["start"] - words[j - 1]["end"]
+    last = words[j - 1]["word"].strip()[-1:]
+    return gap + (0.5 if last in ".?!…。！？" else 0.1 if last in ",;:、，" else 0.0)
+
+
+def _snap_changes(words, max_back=2.5):
+    """Move each change of speaker to the best boundary (biggest pause, sentence end) in
+    the 2.5 s before it: the model often switches a word or two late."""
+    for i in range(1, len(words)):
+        if words[i]["spk"] == words[i - 1]["spk"]:
+            continue
+        best, best_score = i, _boundary_score(words, i)
+        j = i - 1
+        while j > 0 and words[i]["start"] - words[j]["start"] <= max_back and words[j - 1]["spk"] == words[i - 1]["spk"]:
+            score = _boundary_score(words, j)
+            if score > best_score + 0.05:
+                best, best_score = j, score
+            j -= 1
+        for k in range(best, i):
+            words[k]["spk"] = words[i]["spk"]
+    return words
+
+
+def _smooth(words, min_words=3, min_secs=1.0):
+    """Very short speaker runs are blips: they take the speaker around them, unless they're
+    a real short turn ("Thanks." after a pause)."""
+    changed = True
+    while changed:
+        changed = False
+        runs = _runs(words)
+        for i, r in enumerate(runs):
+            if len(runs) > 1 and (len(r) < min_words or r[-1]["end"] - r[0]["start"] < min_secs):
+                pause_before = i > 0 and r[0]["start"] - runs[i - 1][-1]["end"] > 0.4
+                if pause_before and r[-1]["word"].strip()[-1:] in ".?!…。！？":
+                    continue
+                target = runs[i - 1][-1]["spk"] if i > 0 else runs[i + 1][0]["spk"]
+                for w in r:
+                    w["spk"] = target
+                changed = True
+                break
+    return words
+
+
+def speaker_lines(words, segs, cjk=False):
+    """Lines (start, end, text, speaker): like build_lines, but a change of speaker always
+    starts a new line."""
+    words = _smooth(_snap_changes(_label_words([dict(w) for w in words if w["word"].strip()], segs)))
+    lines = []
+    for r in _runs(words):
+        lines += [(a, b, t, r[0]["spk"]) for a, b, t in build_lines(r, cjk)]
+    return sorted(lines, key=lambda l: l[0])
+
+
+def dash_pairs(lines, cjk=False):
+    """Indices (i, i+1) of quick two-speaker exchanges to show as one '- a / - b' subtitle."""
+    short = 16 if cjk else 40
+    pairs, i = [], 0
+    while i + 1 < len(lines):
+        a, b = lines[i], lines[i + 1]
+        if (len(a) > 3 and a[3] != b[3] and len(a[2]) <= short and len(b[2]) <= short
+                and b[0] - a[1] < 0.6 and b[1] - a[0] <= 4.5):
+            pairs.append(i)
+            i += 2
+        else:
+            i += 1
+    return pairs
+
+
+def apply_dashes(lines, pairs):
+    """Plain (start, end, text) subtitles, with each pair joined as '- a\\n- b'."""
+    pairs, out, i = set(pairs), [], 0
+    while i < len(lines):
+        if i in pairs and i + 1 < len(lines):
+            a, b = lines[i], lines[i + 1]
+            out.append([a[0], b[1], f"- {a[2]}\n- {b[2]}"])
+            i += 2
+        else:
+            out.append(list(lines[i][:3]))
+            i += 1
+    for n in range(len(out) - 1):            # never overlap the next subtitle
+        out[n][1] = min(out[n][1], max(out[n + 1][0] - 0.05, out[n][0] + 0.3))
+    return [tuple(x) for x in out]

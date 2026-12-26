@@ -478,6 +478,27 @@ def tidy_timings(lines):
     return out
 
 
+# "Mr." / "Dr." etc. end in a full stop but don't end the sentence: splitting there made
+# opus-mt translate "Mr." and "Ravetti!" separately ("El Sr. ¡Ravetti!").
+_ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof", "mt", "vs", "etc", "lt", "col",
+                  "gen", "sgt", "capt", "rev", "no", "ft", "sra", "srta", "dra", "ud", "uds", "mme", "mlle"}
+
+
+def split_sentences(text):
+    """Split text at sentence ends (. ! ? …), but not after common abbreviations or initials."""
+    parts = re.split(r"(?<=[.!?…])\s+", text)
+    out = []
+    for part in parts:
+        if out:
+            last = re.findall(r"([A-Za-zÀ-ÿ]+)\.$", out[-1])
+            if last and (last[0].lower() in _ABBREVIATIONS or len(last[0]) == 1):
+                out[-1] = f"{out[-1]} {part}"
+                continue
+        if part:
+            out.append(part)
+    return out
+
+
 def translate_lines(lines, src, tgt):
     """Translate (start, end, text) lines locally, keeping their timings."""
     log(f"   [Transformer] Translating {src.upper()} -> {tgt.upper()} locally (batched)...")
@@ -489,11 +510,10 @@ def translate_lines(lines, src, tgt):
     # opus-mt tends to drop the second sentence of a line, so translate
     # sentence by sentence and join each line back together.
     pieces, owners = [], []
-    for n, (_, _, text) in enumerate(lines):
-        for sentence in re.split(r"(?<=[.!?…])\s+", text):
-            if sentence:
-                pieces.append(sentence)
-                owners.append(n)
+    for n, line in enumerate(lines):
+        for sentence in split_sentences(line[2]):
+            pieces.append(sentence)
+            owners.append(n)
 
     # Batch sentences of similar length together (far less padding), then put
     # the results back in their original order.
@@ -639,6 +659,13 @@ def make_subtitles(audio_path, lang, file_path, existing_subs, tmp, legacy=False
             lines, note = spanish()
         if not lines:
             continue
+        if len(lines[0]) > 3:
+            # Speaker-labelled lines (from Cohere): pair quick exchanges as "- a / - b",
+            # choosing the pairs from the spoken-language lines so every track matches.
+            if "pairs" not in cache:
+                cache["pairs"] = cohere_asr.dash_pairs(source(), lang in cohere_asr.CJK)
+            same_shape = len(lines) == len(source())
+            lines = cohere_asr.apply_dashes(lines, cache["pairs"] if same_shape else [])
         path = tmp / f"{code}.srt"
         write_srt(path, lines)
         tag, name = lang_tag(code)
@@ -1170,10 +1197,22 @@ def load_whisper():
 
 
 def cohere_lines(audio_path, lang):
-    """Subtitle lines for the spoken language, timed from Cohere's word timings."""
+    """Lines (start, end, text, speaker) for the spoken language, timed from Cohere's word
+    timings and split wherever the speaker changes (Nemotron 3 Diarization). If speaker
+    detection fails, the lines are still made, just without speaker splits."""
     log(f"   [Cohere] Transcribing ({lang})...")
     words = cohere_asr.asr(audio_path, lang).get("words", [])
-    return cohere_asr.build_lines(words, lang in cohere_asr.CJK)
+    cjk = lang in cohere_asr.CJK
+    try:
+        segs = cohere_asr.speaker_segments(audio_path)
+        lines = cohere_asr.speaker_lines(words, segs, cjk)
+        log(f"   [Speakers] {len({l[3] for l in lines})} voice labels; a new line at every change of speaker.")
+        return lines
+    except Exception as e:
+        if is_gpu_failure(e):
+            raise
+        log(f"   [Warning] Speaker detection failed ({e}); lines made without speaker splits.")
+        return [(a, b, t, 0) for a, b, t in cohere_asr.build_lines(words, cjk)]
 
 
 def translate_text(lines, src, tgt):

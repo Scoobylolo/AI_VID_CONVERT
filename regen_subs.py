@@ -153,7 +153,12 @@ def process(path, args):
         if len(words) < 5:
             log(f"[Keep] {name}: Cohere found almost no speech ({len(words)} words); old AI subtitles kept.")
             return bump("kept_old")
-        source = ca.build_lines(words, lang in CJK)
+        try:
+            source = ca.speaker_lines(words, ca.speaker_segments(wav), lang in CJK)
+        except Exception as e:
+            log(f"[Warning] {name}: speaker detection failed ({e}); lines made without speaker splits.")
+            source = [(a, b, t, 0) for a, b, t in ca.build_lines(words, lang in CJK)]
+        pairs = ca.dash_pairs(source, lang in CJK)
 
         # 3. The tracks
         human_en = next((s for s in streams if s.get("codec_type") == "subtitle" and not is_ai(s)
@@ -187,6 +192,9 @@ def process(path, args):
         cmd = [FFMPEG, "-nostdin", "-v", "error", "-y", "-i", str(local)]
         for n, (code, lines, _) in enumerate(new):
             srt = td / f"new_{n}.srt"
+            if lines and len(lines[0]) > 3:
+                # quick two-speaker exchanges as "- a / - b", paired the same way in every track
+                lines = ca.apply_dashes(lines, pairs if len(lines) == len(source) else [])
             write_srt(srt, lines)
             cmd += ["-i", str(srt)]
         maps = []
