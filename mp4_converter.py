@@ -14,6 +14,7 @@ import torch
 from pathlib import Path
 from types import SimpleNamespace
 from faster_whisper import WhisperModel, BatchedInferencePipeline, decode_audio
+import cohere_asr
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from transformers.utils import logging as hf_logging
 
@@ -58,6 +59,7 @@ DEFAULT_JOBS = 3
 TRANS_MODELS = {
     ("en", "es"): "Helsinki-NLP/opus-mt-en-es",
     ("es", "en"): "Helsinki-NLP/opus-mt-es-en",
+    **cohere_asr.TO_ENGLISH_MODELS,
 }
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".avi", ".mov"}
 SAMPLE_RATE = 16000
@@ -197,19 +199,23 @@ def local_model(repo, folder=None):
 
 
 def get_translation_model(src, tgt):
+    """opus-mt model for one direction, loaded on first use.
+
+    A failure isn't remembered: the next file tries again. It's raised, so the file
+    fails (and is retried) instead of silently losing its translated tracks, and a
+    GPU error stops the pass so a fresh process can retry.
+    """
     key = (src, tgt)
     if key not in _trans_cache:
         name = TRANS_MODELS[key]
         log(f"Loading Translation Model ({name})...")
-        try:
-            path = local_model(name)
-            tok = AutoTokenizer.from_pretrained(path)
-            mdl = AutoModelForSeq2SeqLM.from_pretrained(path).to(DEVICE)
-            _trans_cache[key] = (tok, mdl)
-            log("   [System] Translation model loaded.")
-        except Exception as e:
-            log(f"Warning: Translation model failed to load. Error: {e}")
-            _trans_cache[key] = (None, None)
+        path = local_model(name)
+        tok = AutoTokenizer.from_pretrained(path)
+        mdl = AutoModelForSeq2SeqLM.from_pretrained(path).to(DEVICE)
+        if DEVICE == "cuda":
+            mdl = mdl.half()     # same translations in testing, ~4x faster than 32-bit
+        _trans_cache[key] = (tok, mdl)
+        log("   [System] Translation model loaded.")
     return _trans_cache[key]
 
 
@@ -333,7 +339,7 @@ def speech_track(info):
     return 0
 
 
-def tagged_language(info, model):
+def tagged_language(info):
     """Whisper code from the speech track's language tag, if it has a usable one."""
     k = speech_track(info)
     if k is None:
@@ -341,7 +347,7 @@ def tagged_language(info, model):
     s = [st for st in info.get("streams", []) if st.get("codec_type") == "audio"][k]
     tag = (s.get("tags", {}).get("language") or "").lower()
     tag = ISO_639_2_B.get(tag, tag)
-    if tag in model.supported_languages:
+    if tag in LANGUAGES:
         return tag
     for code, (iso, _) in LANGUAGES.items():
         if iso == tag:
@@ -489,15 +495,20 @@ def translate_lines(lines, src, tgt):
                 pieces.append(sentence)
                 owners.append(n)
 
-    translated = []
-    batch_size = 32
-    for i in range(0, len(pieces), batch_size):
+    # Batch sentences of similar length together (far less padding), then put
+    # the results back in their original order.
+    order = sorted(range(len(pieces)), key=lambda i: len(pieces[i]))
+    translated = [None] * len(pieces)
+    batch_size = 64
+    for i in range(0, len(order), batch_size):
         check_abort()
-        batch = pieces[i:i + batch_size]
-        inputs = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=512).to(mdl.device)
+        idx = order[i:i + batch_size]
+        inputs = tok([pieces[j] for j in idx], return_tensors="pt", padding=True, truncation=True,
+                     max_length=512).to(mdl.device)
         with torch.inference_mode():
             out = mdl.generate(**inputs, max_length=512, num_beams=4)
-        translated.extend(tok.batch_decode(out, skip_special_tokens=True))
+        for j, text in zip(idx, tok.batch_decode(out, skip_special_tokens=True)):
+            translated[j] = text
 
     joined = [[] for _ in lines]
     for n, text in zip(owners, translated):
@@ -568,7 +579,7 @@ def read_sub_track(file_path, sub_index, tmp):
     return lines
 
 
-def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp, legacy=False):
+def make_subtitles(audio_path, lang, file_path, existing_subs, tmp, legacy=False):
     """Build AI subtitle tracks for a video; return [(srt path, tag, title)].
 
     Every file gets the spoken language, English and Spanish. The file's own
@@ -590,7 +601,10 @@ def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp, le
 
     def source():
         if "source" not in cache:
-            cache["source"] = transcribe(pipeline, audio_path, lang, "transcribe")
+            if lang in cohere_asr.COHERE_LANGS:
+                cache["source"] = cohere_lines(audio_path, lang)
+            else:
+                cache["source"] = transcribe(load_whisper()[1], audio_path, lang, "transcribe")
         return cache["source"]
 
     def english():
@@ -598,10 +612,10 @@ def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp, le
             if lang == "en":
                 cache["en"] = source()
             elif (lang, "en") in TRANS_MODELS:
-                cache["en"] = translate_lines(source(), lang, "en")
+                cache["en"] = translate_text(source(), lang, "en")
             else:
                 # Whisper large-v3 translates any language straight to English.
-                cache["en"] = transcribe(pipeline, audio_path, lang, "translate")
+                cache["en"] = transcribe(load_whisper()[1], audio_path, lang, "translate")
         return cache["en"]
 
     def spanish():
@@ -612,8 +626,8 @@ def make_subtitles(pipeline, audio_path, lang, file_path, existing_subs, tmp, le
             lines = read_sub_track(file_path, human, tmp)
             if lines:
                 log("   [Subtitles] Translating the file's own English subtitles to Spanish.")
-                return translate_lines(lines, "en", "es"), "AI translated from English subs"
-        return translate_lines(english(), "en", "es"), "AI translated"
+                return translate_text(lines, "en", "es"), "AI translated from English subs"
+        return translate_text(english(), "en", "es"), "AI translated"
 
     out = []
     for code in todo:
@@ -784,7 +798,7 @@ def move_into_place(src, dest):
     os.replace(partial, dest)
 
 
-def process_video_parallel(file_path, input_root, model, pipeline, output_folder, forced_lang, crf,
+def process_video_parallel(file_path, input_root, output_folder, forced_lang, crf,
                            replace_original, subs_only=False):
     filename = file_path.name
     if _abort.is_set():      # stopping (Ctrl-C or GPU failure): don't start queued files
@@ -932,13 +946,18 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                     if forced_lang:
                         log(f"   [Config] Language forced to: {forced_lang.upper()}")
                         lang = forced_lang
-                    elif tagged_language(info, model):
-                        lang = tagged_language(info, model)
+                    elif tagged_language(info):
+                        lang = tagged_language(info)
                         log(f"   [Config] Audio track is tagged as: {lang.upper()}")
                     else:
-                        lang = detect_language(model, audio_temp_for_ai)
+                        dur = video_duration(info, video_index) or 0
+                        lang = cohere_asr.file_language(audio_temp_for_ai, dur, tmp, ENC_FFMPEG)
+                        if lang:
+                            log(f"   [Auto-Detect] Cohere hears: {lang.upper()}")
+                        else:
+                            lang = detect_language(load_whisper()[0], audio_temp_for_ai)
                     try:
-                        subtitles = make_subtitles(pipeline, audio_temp_for_ai, lang, file_path, existing_subs, tmp, legacy)
+                        subtitles = make_subtitles(audio_temp_for_ai, lang, file_path, existing_subs, tmp, legacy)
                     finally:
                         # Torch keeps freed GPU memory reserved; hand it back so Whisper
                         # (CTranslate2) can't run out of memory on a later movie.
@@ -1004,6 +1023,9 @@ def process_video_parallel(file_path, input_root, model, pipeline, output_folder
                     f"-metadata:s:s:{out_sub}", f"language={tag}",
                     f"-metadata:s:s:{out_sub}", f"title={title}",
                 ]
+                if lang in cohere_asr.COHERE_LANGS:
+                    # marks tracks made with Cohere, so regen_subs.py leaves them alone
+                    sub_options += [f"-metadata:s:s:{out_sub}", f"AI_ENGINE={cohere_asr.ENGINE_TAG}"]
                 out_sub += 1
 
             mux_cmd = list(FFMPEG)
@@ -1134,11 +1156,29 @@ def find_videos(input_path, output_folder):
     return found
 
 
+_whisper = {}
+
+
 def load_whisper():
-    print(f"Loading Whisper '{MODEL_SIZE}' model (faster-whisper, {DEVICE})...")
-    compute_type = "float16" if DEVICE == "cuda" else "int8"
-    model = WhisperModel(local_model(*WHISPER_REPO), device=DEVICE, compute_type=compute_type)
-    return model, BatchedInferencePipeline(model=model)
+    """Whisper, loaded the first time a language Cohere doesn't support comes up."""
+    if not _whisper:
+        log(f"   [System] Loading Whisper '{MODEL_SIZE}' (for a language Cohere doesn't support)...")
+        compute_type = "float16" if DEVICE == "cuda" else "int8"
+        model = WhisperModel(local_model(*WHISPER_REPO), device=DEVICE, compute_type=compute_type)
+        _whisper.update(model=model, pipeline=BatchedInferencePipeline(model=model))
+    return _whisper["model"], _whisper["pipeline"]
+
+
+def cohere_lines(audio_path, lang):
+    """Subtitle lines for the spoken language, timed from Cohere's word timings."""
+    log(f"   [Cohere] Transcribing ({lang})...")
+    words = cohere_asr.asr(audio_path, lang).get("words", [])
+    return cohere_asr.build_lines(words, lang in cohere_asr.CJK)
+
+
+def translate_text(lines, src, tgt):
+    """opus-mt, a whole sentence at a time (see cohere_asr.translate_sentences)."""
+    return cohere_asr.translate_sentences(lines, src, tgt, translate_lines)
 
 
 if __name__ == "__main__":
@@ -1192,10 +1232,10 @@ if __name__ == "__main__":
 
     os.makedirs(args.output, exist_ok=True)
 
-    model, pipeline = load_whisper()
-    if args.language and args.language not in model.supported_languages:
-        print(f"Error: '{args.language}' is not a language Whisper knows.")
+    if args.language and args.language not in LANGUAGES:
+        print(f"Error: '{args.language}' is not a language code this script knows (e.g. en, es, ja).")
         sys.exit(1)
+    started_server = cohere_asr.start_server(print)
 
     jobs = min(args.jobs, len(files_to_process))
     SHOW_FFMPEG_STATS = jobs == 1
@@ -1204,7 +1244,7 @@ if __name__ == "__main__":
 
     pool = ThreadPoolExecutor(max_workers=jobs)
     futures = [
-        pool.submit(process_video_parallel, video, input_root, model, pipeline, args.output,
+        pool.submit(process_video_parallel, video, input_root, args.output,
                     args.language, args.crf, args.replace, args.subs_only)
         for video, input_root in work
     ]
@@ -1219,5 +1259,7 @@ if __name__ == "__main__":
         pool.shutdown(wait=False, cancel_futures=True)
         kill_all_processes()
     pool.shutdown(wait=True)
+    if started_server:
+        cohere_asr.stop_server(print)
     if _gpu_failed.is_set():
         sys.exit(3)   # the runner sees this and starts another pass with a fresh process

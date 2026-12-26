@@ -33,32 +33,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import requests
-
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import mp4_converter as C  # noqa: E402  (language tables, speech-track choice, opus-mt translation)
 
+import cohere_asr as ca  # noqa: E402  (Cohere server, transcription, line building)
+
 FFMPEG = C.ENC_FFMPEG
-URL = "http://127.0.0.1:8011/v1/audio/transcriptions"
-CONTAINER = "cohere-asr"
-IMAGE = "vllm/vllm-openai:cohere-asr-v2"
-ENGINE_TAG = "cohere-transcribe-2.0"
+ENGINE_TAG = ca.ENGINE_TAG
 WORK_DIR = "/var/tmp"                      # SSD
 RECENT_FILE_SECS = 600
 KEEP_NOTE = "AI translated from English subs"
-CJK = {"ja", "zh"}
-COHERE_LANGS = {"en", "es", "fr", "it", "pt", "de", "nl", "pl", "el", "ja", "zh", "ko", "vi", "ar"}
-
-# opus-mt models for translating into English (en<->es are in mp4_converter already)
-C.TRANS_MODELS.update({
-    ("ja", "en"): "Helsinki-NLP/opus-mt-ja-en", ("it", "en"): "Helsinki-NLP/opus-mt-it-en",
-    ("de", "en"): "Helsinki-NLP/opus-mt-de-en", ("fr", "en"): "Helsinki-NLP/opus-mt-fr-en",
-    ("ko", "en"): "Helsinki-NLP/opus-mt-ko-en", ("zh", "en"): "Helsinki-NLP/opus-mt-zh-en",
-    ("nl", "en"): "Helsinki-NLP/opus-mt-nl-en", ("pl", "en"): "Helsinki-NLP/opus-mt-pl-en",
-    ("vi", "en"): "Helsinki-NLP/opus-mt-vi-en", ("ar", "en"): "Helsinki-NLP/opus-mt-ar-en",
-    ("pt", "en"): "Helsinki-NLP/opus-mt-ROMANCE-en", ("el", "en"): "Helsinki-NLP/opus-mt-grk-en",
-})
+CJK, COHERE_LANGS = ca.CJK, ca.COHERE_LANGS
 
 _lock = threading.Lock()
 _gpu = threading.Lock()          # translation models share the GPU with vLLM: one at a time
@@ -92,144 +78,6 @@ def fingerprint(path):
         return None
 
 
-# ---------- vLLM server ----------
-
-def server_up():
-    try:
-        return requests.get("http://127.0.0.1:8011/v1/models", timeout=3).ok
-    except requests.RequestException:
-        return False
-
-
-def start_server():
-    if server_up():
-        return False
-    run(["docker", "rm", "-f", CONTAINER])
-    cmd = ["docker", "run", "-d", "--name", CONTAINER, "--gpus", "all", "--ipc", "host",
-           "-p", "127.0.0.1:8011:8000", "-v", f"{HERE / 'models'}:/models:ro",
-           "-e", "VLLM_USE_V2_MODEL_RUNNER=1", "-e", "VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3",
-           "-e", "VLLM_MAX_AUDIO_DECODE_DURATION_S=14400", "-e", "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=2000",
-           "-e", "VLLM_MAX_AUDIO_DECODE_BYTES=2147483648", "-e", "HF_HUB_OFFLINE=1",
-           IMAGE, "/models/cohere-transcribe-2.0-vllm", "--served-model-name", "cohere",
-           "--trust-remote-code", "--max-num-seqs", "1024", "--max-num-batched-tokens", "16384",
-           "--gpu-memory-utilization", "0.6"]
-    if run(cmd).returncode != 0:
-        sys.exit("Could not start the vLLM container.")
-    for _ in range(120):
-        if server_up():
-            log("[Server] Cohere Transcribe 2 (vLLM) is ready.")
-            return True
-        time.sleep(2)
-    sys.exit("The vLLM server didn't come up; see: docker logs cohere-asr")
-
-
-def stop_server():
-    run(["docker", "rm", "-f", CONTAINER])
-    log("[Server] stopped.")
-
-
-def asr(wav, language=None, timestamps=True):
-    data = {"model": "cohere", "response_format": "verbose_json"}
-    if language:
-        data["language"] = language
-    if timestamps:
-        data["timestamp_granularities[]"] = "word"
-    for attempt in range(3):
-        try:
-            with open(wav, "rb") as fh:
-                r = requests.post(URL, files={"file": fh}, data=data, timeout=3600)
-            if r.status_code == 400:
-                return {"text": "", "words": []}        # e.g. a clip with no audio in it
-            r.raise_for_status()
-            return r.json()
-        except requests.RequestException:
-            if attempt == 2:
-                raise
-            time.sleep(5 * (attempt + 1))
-
-
-# ---------- language ----------
-
-STOPWORDS = {
-    "en": "the and you to of is that it what this be have not we for are was on my me don't i'm",
-    "es": "que de no la el y es en lo un por me se una los para te qué con mi está pero",
-    "fr": "le de et la les je vous que pas est un une ce il qui ne tu c'est mais",
-    "it": "di che non il è e un per mi ti si una ho lo cosa sono io questo ma",
-    "pt": "que não de o a é e um você eu se do da em com para uma isso está",
-    "de": "ich die der und nicht das ist du sie es zu ein was wir mit auf",
-    "nl": "de het een en ik je niet dat is van wat op zijn we",
-    "pl": "nie się to i w na że jest co z jak tak ja mnie",
-}
-STOPWORDS = {k: set(v.split()) for k, v in STOPWORDS.items()}
-
-
-def detect_language(text):
-    """Language of a transcript, from its script or its most common words."""
-    if len(re.findall(r"[\u3040-\u30ff]", text)) > 10:
-        return "ja"
-    if len(re.findall(r"[\uac00-\ud7af]", text)) > 10:
-        return "ko"
-    if len(re.findall(r"[\u4e00-\u9fff]", text)) > 20:
-        return "zh"
-    if len(re.findall(r"[\u0600-\u06ff]", text)) > 20:
-        return "ar"
-    if len(re.findall(r"[\u0370-\u03ff]", text)) > 20:
-        return "el"
-    if len(re.findall(r"[ơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹđ]", text.lower())) > 10:
-        return "vi"
-    words = re.findall(r"[a-zà-ÿ']+", text.lower())
-    scores = {k: sum(w in sw for w in words) for k, sw in STOPWORDS.items()}
-    best = max(scores, key=scores.get)
-    return best if scores[best] >= 8 else None
-
-
-# ---------- subtitle lines from word timings ----------
-
-def build_lines(words, cjk):
-    """Group timed words into subtitle lines: a new line at a pause, at the end of a
-    sentence (once the line has some length) or when it gets too long to read."""
-    join = (lambda ws: "".join(w["word"] for w in ws).strip()) if cjk else \
-           (lambda ws: " ".join(w["word"].strip() for w in ws).strip())
-    max_chars, min_sentence = (32, 10) if cjk else (84, 25)
-    groups, cur = [], []
-    for w in words:
-        if not w["word"].strip():
-            continue
-        if cur:
-            gap = w["start"] - cur[-1]["end"]
-            sentence_end = re.search(r"[.!?…。！？]$", cur[-1]["word"].strip())
-            too_long = len(join(cur + [w])) > max_chars or w["end"] - cur[0]["start"] > 7
-            if gap > 1.0 or (sentence_end and len(join(cur)) >= min_sentence):
-                groups.append(cur)
-                cur = []
-            elif too_long:
-                # cut at the last comma/pause mark past the halfway point, if there is one
-                cut = len(cur)
-                for i in range(len(cur) - 1, len(cur) // 2, -1):
-                    if re.search(r"[,;:、，]$", cur[i - 1]["word"].strip()):
-                        cut = i
-                        break
-                groups.append(cur[:cut])
-                cur = cur[cut:]
-        cur.append(w)
-    if cur:
-        groups.append(cur)
-
-    lines = []
-    for g in groups:
-        start, end = g[0]["start"], g[-1]["end"]
-        if g[0]["end"] - start > 1.5:          # a first word stretched over silence
-            start = g[0]["end"] - 0.5
-        lines.append([start, end, join(g)])
-    # Stay on screen a moment after the last word, at least 0.8 s, never over the next line.
-    for n, line in enumerate(lines):
-        end = max(line[1] + 0.3, line[0] + 0.8)
-        if n + 1 < len(lines):
-            end = min(end, max(lines[n + 1][0] - 0.05, line[0] + 0.3))
-        line[1] = end
-    return [tuple(x) for x in lines if x[2]]
-
-
 def write_srt(path, lines):
     with open(path, "w", encoding="utf-8") as f:
         for n, (a, b, t) in enumerate(lines, 1):
@@ -237,35 +85,8 @@ def write_srt(path, lines):
 
 
 def translate(lines, src, tgt):
-    """Translate whole sentences, then share each translation back out over the lines
-    the sentence was split across (in proportion to their length), so a sentence that
-    runs over two lines isn't translated as two meaningless halves."""
-    groups, cur = [], []
-    for line in lines:
-        cur.append(line)
-        if re.search(r"[.!?…。！？]$", line[2].strip()) or len(cur) >= 4:
-            groups.append(cur)
-            cur = []
-    if cur:
-        groups.append(cur)
-    joiner = "" if src in CJK else " "
-    merged = [(g[0][0], g[-1][1], joiner.join(l[2].strip() for l in g)) for g in groups]
-    with _gpu:
-        done = C.translate_lines(merged, src, tgt)
-    out = []
-    for g, (_, _, text) in zip(groups, done):
-        if len(g) == 1:
-            out.append((g[0][0], g[0][1], text))
-            continue
-        words = text.split()
-        weights = [max(1, len(l[2])) for l in g]
-        total, pos = sum(weights), 0
-        for n, (line, w) in enumerate(zip(g, weights)):
-            take = len(words) - pos if n == len(g) - 1 else max(1, round(len(words) * w / total))
-            piece = " ".join(words[pos:pos + take])
-            pos += take
-            out.append((line[0], line[1], piece or "..."))
-    return out
+    with _gpu:                         # translation models share the GPU: one at a time
+        return ca.translate_sentences(lines, src, tgt, C.translate_lines)
 
 
 # ---------- one video ----------
@@ -316,17 +137,7 @@ def process(path, args):
             return bump("failed")
 
         # 1. Language: three one-minute samples, transcribed in auto mode.
-        if duration > 240:
-            text = []
-            for frac in (0.15, 0.45, 0.75):
-                clip = td / f"probe_{frac}.wav"
-                run([FFMPEG, "-nostdin", "-v", "error", "-y", "-ss", str(duration * frac), "-t", "60",
-                     "-i", str(wav), str(clip)])
-                text.append(asr(clip, None, timestamps=False).get("text", ""))
-            text = " ".join(text)
-        else:
-            text = asr(wav, None, timestamps=False).get("text", "")
-        lang = detect_language(text)
+        lang = ca.file_language(wav, duration, td, FFMPEG)
         old_ai = [s for s in streams if is_ai(s)]
         if lang is None:
             # too little speech in the samples: fall back to what the old AI track said
@@ -338,11 +149,11 @@ def process(path, args):
             return bump("kept_old")
 
         # 2. Full transcript with word timings, in that language.
-        words = asr(wav, lang).get("words", [])
+        words = ca.asr(wav, lang).get("words", [])
         if len(words) < 5:
             log(f"[Keep] {name}: Cohere found almost no speech ({len(words)} words); old AI subtitles kept.")
             return bump("kept_old")
-        source = build_lines(words, lang in CJK)
+        source = ca.build_lines(words, lang in CJK)
 
         # 3. The tracks
         human_en = next((s for s in streams if s.get("codec_type") == "subtitle" and not is_ai(s)
@@ -444,14 +255,14 @@ def main():
     if args.limit:
         files = files[:args.limit]
     log(f"Regenerating AI subtitles for {len(files)} videos{' (dry run)' if args.dry_run else ''}...")
-    started = start_server()
+    started = ca.start_server(log)
     t = time.time()
     try:
         with ThreadPoolExecutor(args.jobs) as pool:
             list(pool.map(lambda f: process(f, args), files))
     finally:
         if started and not args.keep_server:
-            stop_server()
+            ca.stop_server(log)
     s = _stats
     log("-" * 60)
     log(f"Done {s['done']} | old subtitles kept {s['kept_old']} | skipped {s['skipped']} | "
