@@ -817,10 +817,21 @@ def video_duration(info, index):
             and not s.get("disposition", {}).get("attached_pic")]
     fmt = float(info.get("format", {}).get("duration") or 0)
     try:
-        d = float(vids[index].get("duration"))
-        return min(d, fmt) if fmt else d
-    except (IndexError, TypeError, ValueError):
+        stream = vids[index]
+    except (IndexError, TypeError):
         return fmt
+    d = None
+    try:
+        d = float(stream.get("duration"))
+    except (TypeError, ValueError):
+        # MKV keeps per-track lengths in a DURATION tag ("02:19:43.376000000") instead
+        tag = {k.lower(): v for k, v in stream.get("tags", {}).items()}.get("duration")
+        m = re.match(r"(\d+):(\d+):([\d.]+)", tag or "")
+        if m:
+            d = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if not d:
+        return fmt
+    return min(d, fmt) if fmt else d
 
 
 def last_video_pts(path, index):
@@ -949,6 +960,8 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
                     "-err_detect", "ignore_err",
                     "-i", str(file_path),
                     "-map", f"0:a:{speech_track(info)}", "-acodec", "pcm_s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
+                    # only as long as the video: a broken audio track can run hours past the film
+                    *(["-t", f"{video_duration(info, video_index):.3f}"] if video_index is not None and video_duration(info, video_index) else []),
                     str(audio_temp_for_ai),
                 ]
                 subprocess.run(extract_cmd, check=True)

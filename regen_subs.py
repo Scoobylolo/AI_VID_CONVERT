@@ -119,6 +119,10 @@ def process(path, args):
     if k is None:
         return bump("skipped")
     duration = float(info["format"].get("duration") or 0)
+    # The speech audio is cut to the video's own length: a broken audio track can claim to
+    # run hours past the end of the film (Public Enemies: 5 h 34 of audio, 2 h 19 of video).
+    vi = C.first_real_video_stream(info)
+    speech_len = (C.video_duration(info, vi) if vi is not None else None) or duration
     if shutil.disk_usage(WORK_DIR).free < stamp[0] * 2.2 + 3e9:
         log(f"[Skip] {name}: not enough free space on the SSD.")
         return bump("skipped")
@@ -132,7 +136,7 @@ def process(path, args):
             return bump("skipped")
         wav = td / "speech.wav"
         if run([FFMPEG, "-nostdin", "-v", "error", "-y", "-i", str(local), "-map", f"0:a:{k}",
-                "-ac", "1", "-ar", "16000", str(wav)]).returncode != 0:
+                "-t", f"{speech_len:.3f}", "-ac", "1", "-ar", "16000", str(wav)]).returncode != 0:
             log(f"[Failed] {name}: couldn't extract its audio.")
             return bump("failed")
 
@@ -140,7 +144,7 @@ def process(path, args):
         #    (detection can be fooled by chanting, babble or whispering); otherwise three
         #    one-minute samples transcribed in auto mode, majority vote.
         tag = C.tagged_language(info)
-        lang = tag if tag in COHERE_LANGS else ca.file_language(wav, duration, td, FFMPEG)
+        lang = tag if tag in COHERE_LANGS else ca.file_language(wav, speech_len, td, FFMPEG)
         old_ai = [s for s in streams if is_ai(s)]
         if lang is None:
             # too little speech in the samples: fall back to what the old AI track said
