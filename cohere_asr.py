@@ -59,9 +59,9 @@ def start_server(log=print):
     cmd = ["docker", "run", "-d", "--name", CONTAINER, "--gpus", "all", "--ipc", "host",
            "-p", "127.0.0.1:8011:8000", "-v", f"{HERE / 'models'}:/models:ro",
            "-e", "VLLM_USE_V2_MODEL_RUNNER=1", "-e", "VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3",
-           # Cohere's sample settings stop at 66 min of audio; films are longer
-           "-e", "VLLM_MAX_AUDIO_DECODE_DURATION_S=14400", "-e", "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=2000",
-           "-e", "VLLM_MAX_AUDIO_DECODE_BYTES=2147483648", "-e", "HF_HUB_OFFLINE=1",
+           # Cohere's sample settings stop at 66 min of audio; films are longer (up to 8 h here: the LOTR extended editions run 4.4 h)
+           "-e", "VLLM_MAX_AUDIO_DECODE_DURATION_S=28800", "-e", "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=4000",
+           "-e", "VLLM_MAX_AUDIO_DECODE_BYTES=4294967296", "-e", "HF_HUB_OFFLINE=1",
            IMAGE, "/models/cohere-transcribe-2.0-vllm", "--served-model-name", "cohere",
            "--trust-remote-code", "--max-num-seqs", "1024", "--max-num-batched-tokens", "16384",
            # leave room on the 24 GB card for the translation models (and Whisper, if needed)
