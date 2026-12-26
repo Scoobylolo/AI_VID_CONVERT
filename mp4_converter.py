@@ -195,7 +195,35 @@ def local_model(repo, folder=None):
         from huggingface_hub import snapshot_download
         log(f"   [System] Downloading {repo} into {path} ...")
         snapshot_download(repo, local_dir=str(path))
+    if not any(path.glob("*.safetensors")) and (path / "pytorch_model.bin").exists():
+        fetch_safetensors(repo, path)
     return str(path)
+
+
+def fetch_safetensors(repo, path):
+    """Old models ship only pytorch_model.bin, a pickle format current PyTorch refuses to
+    load. Hugging Face's own conversion bot (SFconvertbot) usually posts a safe
+    model.safetensors copy on a pull-request branch: download that one."""
+    import requests
+    try:
+        prs = requests.get(f"https://huggingface.co/api/models/{repo}/discussions", timeout=30).json()
+        num = next((d["num"] for d in prs.get("discussions", []) if d.get("isPullRequest")
+                    and (d.get("author") or {}).get("name") == "SFconvertbot"
+                    and "safetensors" in d.get("title", "").lower()), None)
+        if num is None:
+            log(f"   [Warning] {repo}: no safetensors copy found; the model may not load.")
+            return
+        url = f"https://huggingface.co/{repo}/resolve/refs%2Fpr%2F{num}/model.safetensors"
+        tmp = path / "model.safetensors.part"
+        with requests.get(url, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as fh:
+                for chunk in r.iter_content(1 << 20):
+                    fh.write(chunk)
+        tmp.rename(path / "model.safetensors")
+        log(f"   [System] {repo}: using the safetensors copy from SFconvertbot (PR #{num}).")
+    except Exception as e:
+        log(f"   [Warning] {repo}: couldn't fetch a safetensors copy ({e}).")
 
 
 def get_translation_model(src, tgt):

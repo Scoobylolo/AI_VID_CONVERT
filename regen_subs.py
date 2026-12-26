@@ -112,7 +112,7 @@ def process(path, args):
     if not info:
         log(f"[Skip] {name}: could not read it.")
         return bump("skipped")
-    if already_done(info):
+    if already_done(info) and not args.force:
         return bump("skipped")
     streams = info["streams"]
     k = C.speech_track(info)
@@ -136,8 +136,11 @@ def process(path, args):
             log(f"[Failed] {name}: couldn't extract its audio.")
             return bump("failed")
 
-        # 1. Language: three one-minute samples, transcribed in auto mode.
-        lang = ca.file_language(wav, duration, td, FFMPEG)
+        # 1. Language: the speech track's own language tag if it has one Cohere knows
+        #    (detection can be fooled by chanting, babble or whispering); otherwise three
+        #    one-minute samples transcribed in auto mode, majority vote.
+        tag = C.tagged_language(info)
+        lang = tag if tag in COHERE_LANGS else ca.file_language(wav, duration, td, FFMPEG)
         old_ai = [s for s in streams if is_ai(s)]
         if lang is None:
             # too little speech in the samples: fall back to what the old AI track said
@@ -248,6 +251,15 @@ def process(path, args):
             tmp.unlink(missing_ok=True)
 
 
+def safe_process(path, args):
+    """process(), but an unexpected error fails only this video (it's retried next run)."""
+    try:
+        process(path, args)
+    except Exception as e:
+        log(f"[Failed] {path.name}: {type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}. Original untouched.")
+        bump("failed")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-i", "--input", nargs="+", required=True, help="files or folders (searched recursively)")
@@ -255,6 +267,7 @@ def main():
     ap.add_argument("--limit", type=int, help="stop after this many videos (for testing)")
     ap.add_argument("--dry-run", action="store_true", help="transcribe and report, but change no files")
     ap.add_argument("--keep-server", action="store_true", help="leave the vLLM server running afterwards")
+    ap.add_argument("--force", action="store_true", help="redo videos even if they were already regenerated")
     args = ap.parse_args()
     files = []
     for item in args.input:
@@ -267,7 +280,7 @@ def main():
     t = time.time()
     try:
         with ThreadPoolExecutor(args.jobs) as pool:
-            list(pool.map(lambda f: process(f, args), files))
+            list(pool.map(lambda f: safe_process(f, args), files))
     finally:
         if started and not args.keep_server:
             ca.stop_server(log)

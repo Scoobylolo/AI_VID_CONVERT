@@ -117,18 +117,23 @@ _STOPWORDS = {k: set(v.split()) for k, v in {
 
 
 def text_language(text):
-    """Language of a transcript, from its script or its most common words (None if unsure)."""
-    if len(re.findall(r"[\u3040-\u30ff]", text)) > 10:
-        return "ja"
-    if len(re.findall(r"[\uac00-\ud7af]", text)) > 10:
+    """Language of a transcript, from the script most of its letters are in, then from its
+    most common words (None if unsure). Proportions, not counts: a few Japanese characters
+    in an English sample (sung gibberish, a sign read aloud) mustn't make it Japanese."""
+    letters = re.findall(r"\w", text)
+    if not letters:
+        return None
+    share = lambda pattern: len(re.findall(pattern, text)) / len(letters)
+    kana, hangul, han = share(r"[\u3040-\u30ff]"), share(r"[\uac00-\ud7af]"), share(r"[\u4e00-\u9fff]")
+    if kana + han > 0.5:
+        return "ja" if kana > 0.05 else "zh"
+    if hangul > 0.5:
         return "ko"
-    if len(re.findall(r"[\u4e00-\u9fff]", text)) > 20:
-        return "zh"
-    if len(re.findall(r"[\u0600-\u06ff]", text)) > 20:
+    if share(r"[\u0600-\u06ff]") > 0.5:
         return "ar"
-    if len(re.findall(r"[\u0370-\u03ff]", text)) > 20:
+    if share(r"[\u0370-\u03ff]") > 0.5:
         return "el"
-    if len(re.findall(r"[ơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹđ]", text.lower())) > 10:
+    if share(r"[ơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹđ]") > 0.03:
         return "vi"
     words = re.findall(r"[a-zà-ÿ']+", text.lower())
     scores = {k: sum(w in sw for w in words) for k, sw in _STOPWORDS.items()}
@@ -137,16 +142,25 @@ def text_language(text):
 
 
 def file_language(wav, duration, tmp, ffmpeg="ffmpeg"):
-    """Spoken language of a 16 kHz wav: three 1-minute samples in Cohere's auto mode
-    (named-language requests are needed for good word timings, so detect first)."""
+    """Spoken language of a 16 kHz wav: seven 45-second samples spread over the film, each
+    transcribed in Cohere's auto mode and identified on its own; the majority wins. (Named-
+    language requests are needed for good word timings, so detect first.) Many samples, so a
+    few scenes in another language, or Minion-style gibberish, can't outvote the rest."""
     if duration > 240:
-        texts = []
-        for frac in (0.15, 0.45, 0.75):
-            clip = Path(tmp) / f"langprobe_{int(frac * 100)}.wav"
-            _run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{duration * frac:.1f}", "-t", "60",
+        votes = []
+        for k in range(7):
+            frac = 0.10 + k * (0.80 / 6)
+            clip = Path(tmp) / f"langprobe_{k}.wav"
+            _run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{duration * frac:.1f}", "-t", "45",
                   "-i", str(wav), str(clip)])
-            texts.append(asr(clip, None, timestamps=False).get("text", ""))
-        return text_language(" ".join(texts))
+            lang = text_language(asr(clip, None, timestamps=False).get("text", ""))
+            if lang:
+                votes.append(lang)
+        if not votes:
+            return None
+        best = max(set(votes), key=votes.count)
+        # a clear plurality, not a coin toss
+        return best if votes.count(best) >= max(2, len(votes) // 2) else None
     return text_language(asr(wav, None, timestamps=False).get("text", ""))
 
 
