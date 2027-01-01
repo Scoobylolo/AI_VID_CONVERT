@@ -8,6 +8,8 @@ import json
 import tempfile
 import threading
 import time
+import gc
+import requests
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
@@ -48,10 +50,13 @@ CRF_MIN, CRF_MAX = 16, 44
 SAMPLE_POINTS = (0.15, 0.35, 0.55, 0.75)   # skips opening logos and end credits
 SAMPLE_SECONDS = 20
 FALLBACK_CRF = "30"            # used only if VMAF scoring is unavailable
+NO_VMAF_CRF = "28"             # fixed CRF when --no-vmaf skips the VMAF search
 # Working files (encoded video, lossless VMAF samples) can be several GB per
 # movie; /tmp is a RAM disk here, so keep them on the system SSD instead.
 WORK_DIR = "/var/tmp/ai_vid_work"
 os.makedirs(WORK_DIR, exist_ok=True)
+# Always-on local Whisper server (homelab/whisper/server.py); used with --no-cohere.
+WHISPER_SERVER_URL = os.environ.get("WHISPER_SERVER_URL", "http://127.0.0.1:9000").rstrip("/")
 # One SVT-AV1 encode can't keep 24 threads busy at 720p. Measured on 720p
 # anime with 24 threads: 1 job 15.7x real time, 2 = 19.1x, 3 = 20.2x, 4 = 19.2x.
 DEFAULT_JOBS = 3
@@ -111,7 +116,10 @@ ISO_639_2_B = {
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # Translation models are loaded on first use, one per direction.
+# Keep a small LRU cache so many source languages can't accumulate on the GPU.
 _trans_cache = {}
+_trans_order = []
+_TRANS_CACHE_MAX = 4
 
 # With --jobs > 1, several files are processed at once. They share one
 # Whisper model, so GPU work (Whisper + translation) runs one file at a time;
@@ -234,16 +242,27 @@ def get_translation_model(src, tgt):
     GPU error stops the pass so a fresh process can retry.
     """
     key = (src, tgt)
-    if key not in _trans_cache:
-        name = TRANS_MODELS[key]
-        log(f"Loading Translation Model ({name})...")
-        path = local_model(name)
-        tok = AutoTokenizer.from_pretrained(path)
-        mdl = AutoModelForSeq2SeqLM.from_pretrained(path).to(DEVICE)
+    if key in _trans_cache:
+        if key in _trans_order:
+            _trans_order.remove(key)
+        _trans_order.append(key)
+        return _trans_cache[key]
+    while len(_trans_cache) >= _TRANS_CACHE_MAX:
+        old = _trans_order.pop(0)
+        _trans_cache.pop(old, None)
+        gc.collect()
         if DEVICE == "cuda":
-            mdl = mdl.half()     # same translations in testing, ~4x faster than 32-bit
-        _trans_cache[key] = (tok, mdl)
-        log("   [System] Translation model loaded.")
+            torch.cuda.empty_cache()
+    name = TRANS_MODELS[key]
+    log(f"Loading Translation Model ({name})...")
+    path = local_model(name)
+    tok = AutoTokenizer.from_pretrained(path)
+    mdl = AutoModelForSeq2SeqLM.from_pretrained(path).to(DEVICE)
+    if DEVICE == "cuda":
+        mdl = mdl.half()     # same translations in testing, ~4x faster than 32-bit
+    _trans_cache[key] = (tok, mdl)
+    _trans_order.append(key)
+    log("   [System] Translation model loaded.")
     return _trans_cache[key]
 
 
@@ -256,6 +275,12 @@ def parse_arguments():
                         help="Force the spoken language (Whisper code, e.g. en, es, ja).")
     parser.add_argument("--crf", type=str, default=None,
                         help="Fixed CRF (lower = better). Default: search per movie for VMAF >= --target-vmaf.")
+    parser.add_argument("--no-vmaf", action="store_true",
+                        help="Skip the per-file VMAF CRF search and use a fixed CRF "
+                             f"(--crf if given, otherwise {NO_VMAF_CRF}). Much faster on short clips.")
+    parser.add_argument("--no-cohere", action="store_true",
+                        help="Do not use Cohere vLLM ASR; use the always-on Whisper HTTP "
+                             f"server ({WHISPER_SERVER_URL}) for language detection and subtitles.")
     parser.add_argument("--target-vmaf", type=float, default=TARGET_VMAF,
                         help=f"Quality target for the CRF search (default {TARGET_VMAF}).")
     parser.add_argument("-r", "--replace", action="store_true", help="Overwrite original file on success.")
@@ -311,6 +336,41 @@ def probe_duration(file_path):
         return float(data["format"]["duration"])
     except (TypeError, KeyError, ValueError):
         return None
+
+
+# Movies whose AV1 re-encode came out bigger than the original: the original is kept, and listed here
+# (path, size, mtime) so later runs skip them instead of encoding them again just to discard the result.
+# A changed file (different size or mtime) is converted normally again.
+KEEP_ORIGINAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keep_original.json")
+_keep_lock = threading.Lock()
+
+
+def _load_keep_list():
+    try:
+        with open(KEEP_ORIGINAL_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def is_kept_original(path):
+    entry = _load_keep_list().get(str(path))
+    if not entry:
+        return None
+    st = os.stat(path)
+    return entry if (entry.get("size") == st.st_size and int(entry.get("mtime", 0)) == int(st.st_mtime)) else None
+
+
+def remember_kept_original(path, new_size):
+    st = os.stat(path)
+    with _keep_lock:
+        data = _load_keep_list()
+        data[str(path)] = {"size": st.st_size, "mtime": int(st.st_mtime), "av1_size": int(new_size),
+                           "date": time.strftime("%Y-%m-%d")}
+        tmp = KEEP_ORIGINAL_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, KEEP_ORIGINAL_FILE)
 
 
 def is_already_processed(info):
@@ -395,6 +455,102 @@ def detect_language(model, audio_path):
     lang, prob, _ = model.detect_language(audio=audio, vad_filter=True, language_detection_segments=4)
     log(f"   [Auto-Detect] Detected: {lang.upper()} ({prob:.0%} confidence)")
     return lang
+
+
+def detect_language_server(audio_path, duration, tmp):
+    """Ask the always-on Whisper server for the spoken language, with 3 probes for longer clips."""
+    if duration and duration > 60:
+        points = [(duration * p, 30) for p in (0.2, 0.5, 0.8)]
+    else:
+        points = [(0, None)]
+    votes = {}
+    for i, (start, length) in enumerate(points):
+        clip = Path(tmp) / f"langprobe_srv{i}.wav"
+        cmd = FFMPEG + []
+        if start:
+            cmd += ["-ss", f"{start:.2f}"]
+        if length:
+            cmd += ["-t", str(length)]
+        cmd += ["-i", str(audio_path), "-ac", "1", "-ar", str(SAMPLE_RATE), str(clip)]
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True)
+        try:
+            for attempt in range(8):
+                check_abort()
+                try:
+                    with open(clip, "rb") as fh:
+                        r = requests.post(f"{WHISPER_SERVER_URL}/detect-language",
+                                          files={"audio_file": (clip.name, fh, "audio/wav")},
+                                          timeout=(10, 120))
+                    if r.status_code == 503:
+                        raise requests.RequestException("Whisper server busy")
+                    r.raise_for_status()
+                    j = r.json()
+                    break
+                except requests.RequestException as e:
+                    if attempt == 7:
+                        raise
+                    wait = min(30, 5 * (attempt + 1))
+                    log(f"   [Warning] Whisper server language detection failed ({e}); "
+                        f"retrying in {wait}s...")
+                    time.sleep(wait)
+        finally:
+            clip.unlink(missing_ok=True)
+        lang = (j.get("language_code") or "").strip().lower()
+        if lang and lang != "und":
+            votes[lang] = votes.get(lang, 0.0) + float(j.get("confidence") or 0)
+    if not votes:
+        return None
+    best = max(votes, key=votes.get)
+    log(f"   [Auto-Detect] Whisper server hears: {best.upper()} "
+        f"({votes[best] / len(points):.0%} confidence)")
+    return best
+
+
+def transcribe_server(audio_path, language, task):
+    """Transcribe/translate through the always-on Whisper HTTP server."""
+    log(f"   [Whisper server] Generating {task} ({language})...")
+    endpoint = "v1/audio/translations" if task == "translate" else "v1/audio/transcriptions"
+    data = {"model": "whisper-1", "response_format": "verbose_json",
+            "timestamp_granularities[]": "word"}
+    if task == "transcribe" and language:
+        data["language"] = language
+    for attempt in range(8):
+        check_abort()
+        try:
+            with open(audio_path, "rb") as fh:
+                r = requests.post(
+                    f"{WHISPER_SERVER_URL}/{endpoint}",
+                    files={"file": (Path(audio_path).name, fh, "audio/wav")},
+                    data=data, timeout=(10, 7200))
+            if r.status_code == 503:
+                raise requests.RequestException("Whisper server busy")
+            r.raise_for_status()
+            break
+        except requests.RequestException as e:
+            if attempt == 7:
+                raise
+            wait = min(30, 5 * (attempt + 1))
+            log(f"   [Warning] Whisper server failed ({e}); retrying in {wait}s...")
+            time.sleep(wait)
+    result = r.json()
+    segments = []
+    for seg in result.get("segments", []):
+        words = [SimpleNamespace(word=w.get("word", ""), start=float(w.get("start", 0)),
+                                 end=float(w.get("end", 0)))
+                 for w in seg.get("words") or []]
+        segments.append(SimpleNamespace(start=float(seg["start"]), end=float(seg["end"]),
+                                        text=seg.get("text", ""), words=words or None))
+    lines = []
+    for seg in segments:
+        check_abort()
+        lines.extend(split_on_words(seg))
+    return tidy_timings([line for line in lines if line[2]])
+
+
+def transcribe_any(audio_path, language, task, use_server=False):
+    if use_server:
+        return transcribe_server(audio_path, language, task)
+    return transcribe(load_whisper()[1], audio_path, language, task)
 
 
 def transcribe(pipeline, audio_path, language, task):
@@ -627,7 +783,7 @@ def read_sub_track(file_path, sub_index, tmp):
     return lines
 
 
-def make_subtitles(audio_path, lang, file_path, existing_subs, tmp, legacy=False):
+def make_subtitles(audio_path, lang, file_path, existing_subs, tmp, legacy=False, no_cohere=False):
     """Build AI subtitle tracks for a video; return [(srt path, tag, title)].
 
     Every file gets the spoken language, English and Spanish. The file's own
@@ -649,10 +805,10 @@ def make_subtitles(audio_path, lang, file_path, existing_subs, tmp, legacy=False
 
     def source():
         if "source" not in cache:
-            if lang in cohere_asr.COHERE_LANGS:
+            if not no_cohere and lang in cohere_asr.COHERE_LANGS:
                 cache["source"] = cohere_lines(audio_path, lang)
             else:
-                cache["source"] = transcribe(load_whisper()[1], audio_path, lang, "transcribe")
+                cache["source"] = transcribe_any(audio_path, lang, "transcribe", no_cohere)
         return cache["source"]
 
     def english():
@@ -663,7 +819,7 @@ def make_subtitles(audio_path, lang, file_path, existing_subs, tmp, legacy=False
                 cache["en"] = translate_text(source(), lang, "en")
             else:
                 # Whisper large-v3 translates any language straight to English.
-                cache["en"] = transcribe(load_whisper()[1], audio_path, lang, "translate")
+                cache["en"] = transcribe_any(audio_path, lang, "translate", no_cohere)
         return cache["en"]
 
     def spanish():
@@ -865,7 +1021,7 @@ def move_into_place(src, dest):
 
 
 def process_video_parallel(file_path, input_root, output_folder, forced_lang, crf,
-                           replace_original, subs_only=False):
+                           replace_original, subs_only=False, no_cohere=False):
     filename = file_path.name
     if _abort.is_set():      # stopping (Ctrl-C or GPU failure): don't start queued files
         return
@@ -890,6 +1046,10 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
     if not info:
         log(f"   [Skip] {filename}: ffprobe could not read it.")
         return
+    if not subs_only and is_kept_original(file_path):
+        log(f"   [Skip] {filename}: its AV1 version was bigger than the original, so the original is kept "
+            f"(listed in keep_original.json).")
+        return
     if not subs_only and is_already_processed(info):
         log(f"   [Skip] {filename} is already AV1 or tagged as processed (use --subs-only to add subtitles).")
         return
@@ -909,6 +1069,16 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
     if subs_only and not has_audio:
         log(f"   [Skip] {filename}: no audio, so no subtitles to make.")
         return
+    if subs_only:
+        # Decide from the file's own tracks before extracting any audio: a converted library is
+        # mostly files that already have every AI track, and extracting a whole soundtrack just
+        # to skip it afterwards costs minutes of disk reading per movie.
+        done_ai = ai_track_langs(existing_subs, legacy)
+        spoken = tagged_language(info)
+        wanted = {lang_tag(c)[0] for c in dict.fromkeys([spoken, "en", "es"])} if spoken else {"eng", "spa"}
+        if done_ai and wanted <= done_ai and (spoken or is_already_processed(info)):
+            log(f"   [Skip] {filename}: already has its AI subtitles.")
+            return
 
     # Mirror the input folder structure so same-named files in different
     # subfolders don't collide in the output folder.
@@ -1017,6 +1187,11 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
                     elif tagged_language(info):
                         lang = tagged_language(info)
                         log(f"   [Config] Audio track is tagged as: {lang.upper()}")
+                    elif no_cohere:
+                        dur = video_duration(info, video_index) or 0
+                        lang = detect_language_server(audio_temp_for_ai, dur, tmp)
+                        if not lang:
+                            raise RuntimeError("Whisper server could not determine the spoken language.")
                     else:
                         dur = video_duration(info, video_index) or 0
                         lang = cohere_asr.file_language(audio_temp_for_ai, dur, tmp, ENC_FFMPEG)
@@ -1025,10 +1200,12 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
                         else:
                             lang = detect_language(load_whisper()[0], audio_temp_for_ai)
                     try:
-                        subtitles = make_subtitles(audio_temp_for_ai, lang, file_path, existing_subs, tmp, legacy)
+                        subtitles = make_subtitles(audio_temp_for_ai, lang, file_path, existing_subs, tmp,
+                                                   legacy, no_cohere=no_cohere)
                     finally:
                         # Torch keeps freed GPU memory reserved; hand it back so Whisper
                         # (CTranslate2) can't run out of memory on a later movie.
+                        gc.collect()
                         if DEVICE == "cuda":
                             torch.cuda.empty_cache()
 
@@ -1091,7 +1268,7 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
                     f"-metadata:s:s:{out_sub}", f"language={tag}",
                     f"-metadata:s:s:{out_sub}", f"title={title}",
                 ]
-                if lang in cohere_asr.COHERE_LANGS:
+                if not no_cohere and lang in cohere_asr.COHERE_LANGS:
                     # marks tracks made with Cohere, so regen_subs.py leaves them alone
                     sub_options += [f"-metadata:s:s:{out_sub}", f"AI_ENGINE={cohere_asr.ENGINE_TAG}"]
                 out_sub += 1
@@ -1164,7 +1341,9 @@ def process_video_parallel(file_path, input_root, output_folder, forced_lang, cr
                 if new_size >= old_size:
                     log(f"   [Size] New file is {new_size / 1e9:.1f} GB, not smaller than the original "
                         f"({old_size / 1e9:.1f} GB): keeping the original.")
-                    verified = False
+                    remember_kept_original(file_path, new_size)
+                    success = True
+                    return
             if replace_original and verified:
                 # Stage the new file next to the original first, so the
                 # original is only deleted once its replacement is on that disk.
@@ -1290,6 +1469,13 @@ if __name__ == "__main__":
     if args.subs_only:
         print("[Subtitles only] Video and audio are copied, not re-encoded;")
         print("  only missing AI subtitle tracks are added.")
+    if args.no_vmaf:
+        if args.crf is None:
+            args.crf = NO_VMAF_CRF
+        print(f"[Quality] VMAF CRF search disabled; using fixed CRF {args.crf}.")
+    if args.no_cohere:
+        print(f"[AI] Cohere ASR disabled; using Whisper server {WHISPER_SERVER_URL} for language "
+              "detection and subtitles.")
     print("=" * 60)
 
     # (file, the folder its output path is mirrored from)
@@ -1315,7 +1501,7 @@ if __name__ == "__main__":
     if args.language and args.language not in LANGUAGES:
         print(f"Error: '{args.language}' is not a language code this script knows (e.g. en, es, ja).")
         sys.exit(1)
-    started_server = cohere_asr.start_server(print)
+    started_server = False if args.no_cohere else cohere_asr.start_server(print)
 
     jobs = min(args.jobs, len(files_to_process))
     SHOW_FFMPEG_STATS = jobs == 1
@@ -1325,7 +1511,7 @@ if __name__ == "__main__":
     pool = ThreadPoolExecutor(max_workers=jobs)
     futures = [
         pool.submit(process_video_parallel, video, input_root, args.output,
-                    args.language, args.crf, args.replace, args.subs_only)
+                    args.language, args.crf, args.replace, args.subs_only, args.no_cohere)
         for video, input_root in work
     ]
     try:

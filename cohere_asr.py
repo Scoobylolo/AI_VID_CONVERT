@@ -20,7 +20,9 @@ from pathlib import Path
 import requests
 
 HERE = Path(__file__).resolve().parent
-URL = "http://127.0.0.1:8011/v1/audio/transcriptions"
+# 8011 belongs to lingua-speech-proxy (Lingua's TTS on localhost), so Cohere uses 8012.
+PORT = 8012
+URL = f"http://127.0.0.1:{PORT}/v1/audio/transcriptions"
 CONTAINER = "cohere-asr"
 IMAGE = "vllm/vllm-openai:cohere-asr-v2"
 ENGINE_TAG = "cohere-transcribe-2.0+speakers"   # stored on the subtitle tracks it makes
@@ -46,7 +48,7 @@ def _run(cmd):
 
 def server_up():
     try:
-        return requests.get("http://127.0.0.1:8011/v1/models", timeout=3).ok
+        return requests.get(f"http://127.0.0.1:{PORT}/v1/models", timeout=3).ok
     except requests.RequestException:
         return False
 
@@ -57,7 +59,7 @@ def start_server(log=print):
         return False
     _run(["docker", "rm", "-f", CONTAINER])
     cmd = ["docker", "run", "-d", "--name", CONTAINER, "--gpus", "all", "--ipc", "host",
-           "-p", "127.0.0.1:8011:8000", "-v", f"{HERE / 'models'}:/models:ro",
+           "-p", f"127.0.0.1:{PORT}:8000", "-v", f"{HERE / 'models'}:/models:ro",
            "-e", "VLLM_USE_V2_MODEL_RUNNER=1", "-e", "VLLM_MAX_AUDIO_PREPROCESS_WORKERS=3",
            # Cohere's sample settings stop at 66 min of audio; films are longer (up to 8 h here: the LOTR extended editions run 4.4 h)
            "-e", "VLLM_MAX_AUDIO_DECODE_DURATION_S=28800", "-e", "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=4000",
